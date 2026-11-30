@@ -62,6 +62,9 @@ pub enum UserEvent {
     TrayClicked(Anchor),
     /// Started again (the app menu entry): show the popup
     Show,
+    /// macOS: retail.app opened again; the popup unless a window is open
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Activated,
     Api(ApiEvent),
 }
 
@@ -1008,13 +1011,24 @@ impl App {
         let replaced = std::fs::metadata(&me)
             .and_then(|m| m.modified())
             .is_ok_and(|t| t > self.started);
+        if !replaced {
+            return;
+        }
         // The new one waits for this one to end before it takes over
-        if replaced
-            && std::process::Command::new(&me)
+        #[cfg(target_os = "macos")]
+        let started = if app_entry::in_app() {
+            app_entry::open(&[single::REPLACING]).map(drop)
+        } else {
+            std::process::Command::new(&me)
                 .arg(single::REPLACING)
                 .spawn()
-                .is_ok()
-        {
+                .map(drop)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let started = std::process::Command::new(&me)
+            .arg(single::REPLACING)
+            .spawn();
+        if started.is_ok() {
             self.tray = None;
             std::process::exit(0);
         }
@@ -1091,6 +1105,8 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         if self.tray.is_none() {
+            #[cfg(target_os = "macos")]
+            tray::on_activate(self.proxy.clone());
             match Tray::new(self.proxy.clone()) {
                 Ok(t) => {
                     self.tray = Some(t);
@@ -1111,6 +1127,14 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Show => {
                 if !self.popup_visible() {
+                    self.show_popup(self.last_anchor);
+                }
+            }
+            UserEvent::Activated => {
+                if !self.popup_visible()
+                    && self.settings_win.is_none()
+                    && self.dashboard_win.is_none()
+                {
                     self.show_popup(self.last_anchor);
                 }
             }
@@ -1604,6 +1628,15 @@ fn edit_input(input: &mut crate::input::TextInput, event: &KeyEvent, shortcut: b
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // The daemon, as root, after an update
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == "--refresh-app") {
+        app_entry::refresh(
+            std::path::Path::new(retail_proto::programs::MACOS_DIR),
+            env!("CARGO_PKG_VERSION"),
+        );
+        return;
+    }
     // A client package installs itself instead of starting
     if let Some(code) = install::run(&args) {
         std::process::exit(code);
@@ -1694,6 +1727,23 @@ fn main() {
         // Another runs: it shows its popup instead
         None => return,
     };
+    // Started outside retail.app (sign-in settings or installs before 1.1.1):
+    // macOS would not show its menu bar icon, so the app's copy takes over
+    #[cfg(target_os = "macos")]
+    if !app_entry::in_app()
+        && let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        && app_entry::bundled(&dir).is_some()
+    {
+        let mut pass = vec![single::REPLACING];
+        if args.iter().any(|a| a == "--show") {
+            pass.push("--show");
+        }
+        if app_entry::open(&pass).is_ok() {
+            return;
+        }
+    }
     let event_loop = builder.build().expect("creating the event loop");
     let proxy = event_loop.create_proxy();
     single::serve(single, proxy.clone());

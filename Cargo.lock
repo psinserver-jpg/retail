@@ -3628,8 +3628,12 @@ version = "1.1.0"
 dependencies = [
  "ab_glyph",
  "arboard",
+ "block2 0.6.2",
  "ksni",
  "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "qrcode",
  "retail-proto",
  "serde",

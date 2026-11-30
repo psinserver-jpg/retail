@@ -140,9 +140,9 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    const APP: &str = "/Applications/retail.app";
+    pub const APP: &str = "/Applications/retail.app";
 
     pub fn add(dir: &Path, version: &str) -> Result<(), String> {
         let app = Path::new(APP);
@@ -168,20 +168,18 @@ mod imp {
              </dict></plist>\n"
         );
         std::fs::write(app.join("Contents/Info.plist"), plist).map_err(err)?;
-        // A script rather than a copy: the programs in `dir` update
-        // themselves, and this keeps opening the current one
-        let launcher = app.join("Contents/MacOS/retail");
-        let tray = dir
-            .join("retail-tray")
-            .display()
-            .to_string()
-            .replace('\'', "'\\''");
-        std::fs::write(&launcher, format!("#!/bin/sh\nexec '{tray}' --show\n")).map_err(err)?;
+        // The tray app itself, not a script that starts the one in `dir`:
+        // macOS shows menu bar icons only of programs inside an app (27).
+        // The daemon copies it again after each update (`refresh`).
+        let exe = app.join("Contents/MacOS/retail-tray");
+        let staged = exe.with_extension("new");
+        std::fs::copy(dir.join("retail-tray"), &staged).map_err(err)?;
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
                 .map_err(err)?;
         }
+        std::fs::rename(&staged, &exe).map_err(err)?;
         if let Some(png) = crate::icon::app_png(256) {
             std::fs::write(
                 app.join("Contents/Resources/retail.icns"),
@@ -189,6 +187,9 @@ mod imp {
             )
             .map_err(err)?;
         }
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", APP])
+            .output();
         // Finder and Launchpad pick up the new app
         let _ = std::process::Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
             .args(["-f", APP])
@@ -199,7 +200,47 @@ mod imp {
     pub fn remove(_dir: &Path) {
         let _ = std::fs::remove_dir_all(APP);
     }
+
+    fn modified(p: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(p).and_then(|m| m.modified()).ok()
+    }
+
+    /// The tray app in retail.app, when it is not older than the one in `dir`
+    pub fn bundled(dir: &Path) -> Option<PathBuf> {
+        let exe = Path::new(APP).join("Contents/MacOS/retail-tray");
+        (modified(&exe)? >= modified(&dir.join("retail-tray"))?).then_some(exe)
+    }
+
+    /// Run by the daemon (as root) when it starts: retail.app gets the
+    /// updated tray app, and one made before 1.1.1 its own copy
+    pub fn refresh(dir: &Path, version: &str) {
+        if Path::new(APP).is_dir() && bundled(dir).is_none() {
+            if let Err(e) = add(dir, version) {
+                eprintln!("retail-tray: {e}");
+            }
+        }
+    }
+
+    /// Whether this program is the one inside an app
+    pub fn in_app() -> bool {
+        std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+    }
+
+    /// Starts retail.app's tray app with `args`, through LaunchServices as
+    /// Finder would (a new one even while this one runs: it takes over)
+    pub fn open(args: &[&str]) -> std::io::Result<std::process::Child> {
+        std::process::Command::new("/usr/bin/open")
+            .args(["-n", "-g", "-a", APP, "--args"])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    }
 }
+
+#[cfg(target_os = "macos")]
+pub use imp::{bundled, in_app, open, refresh};
 
 #[cfg(target_os = "linux")]
 mod imp {

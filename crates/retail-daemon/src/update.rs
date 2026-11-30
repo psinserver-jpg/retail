@@ -244,6 +244,13 @@ pub fn clean_up(state_dir: &Path) {
         // The installer moves it aside while a daemon still has it loaded
         #[cfg(windows)]
         let _ = std::fs::remove_file(bin.join("wintun.dll.old"));
+        // retail.app holds its own copy of the tray app, which may be older
+        #[cfg(target_os = "macos")]
+        if bin.join("retail-tray").is_file() && Path::new("/Applications/retail.app").is_dir() {
+            let _ = std::process::Command::new(bin.join("retail-tray"))
+                .arg("--refresh-app")
+                .output();
+        }
     }
     let _ = std::fs::remove_dir_all(state_dir.join("update"));
 }

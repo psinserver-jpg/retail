@@ -245,10 +245,15 @@ jobs:
           RETAIL_RELEASES="file://$PWD/rel" sh scripts/install.sh
           sleep 2
           /usr/local/bin/retail status
-          # retail.app in Applications, which opens the menu bar app's popup
+          # retail.app in Applications, which is the menu bar app
           plutil -lint /Applications/retail.app/Contents/Info.plist
-          test -x /Applications/retail.app/Contents/MacOS/retail
-          grep -q "/Library/retail/bin/retail-tray' --show" /Applications/retail.app/Contents/MacOS/retail
+          # with its own copy of the tray app (macOS 27 shows no menu bar icon otherwise)
+          cmp /Applications/retail.app/Contents/MacOS/retail-tray /Library/retail/bin/retail-tray
+          codesign --verify --deep --strict /Applications/retail.app
+          # An older copy is replaced when the daemon starts
+          sudo touch /Library/retail/bin/retail-tray
+          sudo /Library/retail/bin/retail-tray --refresh-app
+          test /Applications/retail.app/Contents/MacOS/retail-tray -nt /Library/retail/bin/retail-tray -o ! /Library/retail/bin/retail-tray -nt /Applications/retail.app/Contents/MacOS/retail-tray
           test -s /Applications/retail.app/Contents/Resources/retail.icns
           # The programs in the folder only root can change, links on the PATH
           PLIST=/Library/LaunchDaemons/dev.retail.retaild.plist
