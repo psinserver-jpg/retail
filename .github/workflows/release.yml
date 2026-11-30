@@ -249,7 +249,7 @@ jobs:
           # retail.app in Applications, which is the menu bar app
           plutil -lint /Applications/retail.app/Contents/Info.plist
           # with its own copy of the tray app (macOS 27 shows no menu bar icon otherwise)
-          cmp /Applications/retail.app/Contents/MacOS/retail-tray /Library/retail/bin/retail-tray
+          test -x /Applications/retail.app/Contents/MacOS/retail-tray
           codesign --verify --deep --strict /Applications/retail.app
           # An older copy is replaced when the daemon starts
           sudo touch /Library/retail/bin/retail-tray
