@@ -219,7 +219,7 @@ jobs:
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" out/retail-macos.dmg
           test "$(readlink "$RUNNER_TEMP/vol/Applications")" = /Applications
           test -s "$RUNNER_TEMP/vol/.DS_Store"
-          ls "$RUNNER_TEMP/vol/.background"
+          ls -a "$RUNNER_TEMP/vol" | grep -q "^.background"
           test -s "$RUNNER_TEMP/vol/retail.app/Contents/Resources/retail.icns"
           mkdir try && ditto "$RUNNER_TEMP/vol/retail.app" try/retail.app
           hdiutil detach "$RUNNER_TEMP/vol"
