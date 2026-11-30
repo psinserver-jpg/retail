@@ -187,9 +187,17 @@ mod imp {
             )
             .map_err(err)?;
         }
-        let _ = std::process::Command::new("/usr/bin/codesign")
+        match std::process::Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-", APP])
-            .output();
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => eprintln!(
+                "retail: signing {APP}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => eprintln!("retail: signing {APP}: {e}"),
+        }
         // Finder and Launchpad pick up the new app
         let _ = std::process::Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
             .args(["-f", APP])
