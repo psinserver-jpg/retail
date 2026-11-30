@@ -214,10 +214,11 @@ mod imp {
     /// Run by the daemon (as root) when it starts: retail.app gets the
     /// updated tray app, and one made before 1.1.1 its own copy
     pub fn refresh(dir: &Path, version: &str) {
-        if Path::new(APP).is_dir() && bundled(dir).is_none() {
-            if let Err(e) = add(dir, version) {
-                eprintln!("retail-tray: {e}");
-            }
+        if Path::new(APP).is_dir()
+            && bundled(dir).is_none()
+            && let Err(e) = add(dir, version)
+        {
+            eprintln!("retail-tray: {e}");
         }
     }
 

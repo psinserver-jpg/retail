@@ -196,6 +196,7 @@ jobs:
             lipo -info "uni/$b"
           done
           python3 scripts/bundle.py uni/installer uni/retail-tray retaild=uni/retaild retail=uni/retail
+          chmod +x uni/retail-tray
           uni/retail-tray --write-icns uni/retail.icns
           python3 scripts/bundle.py --app image/retail.app uni/installer uni/retail-tray uni/retail.icns
           codesign --force --deep --sign - image/retail.app
