@@ -74,7 +74,6 @@ def main(argv):
             "icon_size": ICON,
             "text_size": 13,
             "icon_locations": {"retail.app": APP, "Applications": APPS},
-            "hide_extensions": ["retail.app"],
         }
         dmgbuild.build_dmg(out, "retail", settings=settings)
 
