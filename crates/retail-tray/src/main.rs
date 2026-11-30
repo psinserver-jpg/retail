@@ -1623,6 +1623,19 @@ fn main() {
         files::answer_link(api, args.get(i + 1).map_or("", |s| s.as_str()));
         return;
     }
+    // The release build's icon for the disk image's retail.app
+    if let Some(path) = args
+        .iter()
+        .position(|a| a == "--write-icns")
+        .and_then(|i| args.get(i + 1))
+    {
+        let png = icon::app_png(512).expect("icon");
+        if let Err(e) = std::fs::write(path, app_entry::icns(&png)) {
+            eprintln!("retail-tray: {path}: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--preview") {
         let out = args
             .get(i + 1)

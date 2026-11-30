@@ -31,13 +31,13 @@ fn ico(png: &[u8]) -> Vec<u8> {
     out
 }
 
-/// An .icns holding one 256-pixel PNG (`ic08`)
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn icns(png: &[u8]) -> Vec<u8> {
+/// An .icns holding one PNG: `ic08` for 256 pixels, `ic09` for 512
+pub fn icns(png: &[u8]) -> Vec<u8> {
+    let wide = u32::from_be_bytes(png[16..20].try_into().unwrap_or_default());
     let mut out = Vec::with_capacity(16 + png.len());
     out.extend_from_slice(b"icns");
     out.extend_from_slice(&((16 + png.len()) as u32).to_be_bytes());
-    out.extend_from_slice(b"ic08");
+    out.extend_from_slice(if wide >= 512 { b"ic09" } else { b"ic08" });
     out.extend_from_slice(&((8 + png.len()) as u32).to_be_bytes());
     out.extend_from_slice(png);
     out

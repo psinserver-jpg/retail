@@ -6,7 +6,8 @@ invite: the tray app with the other programs appended, then the manifest.
 Run, it installs retail; joining a network comes after, from the tray app.
 
   bundle.py OUT TRAY NAME=PATH...        the installer
-  bundle.py --app OUT.app INSTALLER TRAY macOS: retail.app, with the plain tray
+  bundle.py --app OUT.app INSTALLER TRAY [ICNS]
+                                         macOS: retail.app, with the plain tray
                                          app as its program and the installer
                                          as a resource (so it can be signed)
   bundle.py --dmg OUT.dmg INSTALLER IMG  macOS: the disk image IMG (made with
@@ -39,6 +40,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <key>CFBundleIdentifier</key><string>dev.retail.installer</string>
 <key>CFBundleName</key><string>retail</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>retail</string>
 </dict></plist>
 """
 
@@ -64,7 +66,7 @@ def bundle(out, tray, files):
     os.chmod(out, 0o755)
 
 
-def app(out, installer, tray):
+def app(out, installer, tray, icns=None):
     """retail.app: Contents/MacOS/retail is the tray app, which finds the
     installer at Contents/Resources/retail.package (APP_PACKAGE in package.rs)"""
     contents = os.path.join(out, "Contents")
@@ -75,6 +77,8 @@ def app(out, installer, tray):
     shutil.copyfile(tray, os.path.join(contents, "MacOS", "retail"))
     os.chmod(os.path.join(contents, "MacOS", "retail"), 0o755)
     shutil.copyfile(installer, os.path.join(contents, "Resources", "retail.package"))
+    if icns:
+        shutil.copyfile(icns, os.path.join(contents, "Resources", "retail.icns"))
 
 
 def dmg(out, installer, image):
@@ -223,8 +227,8 @@ def deb(out, installer, arch, version):
 
 
 def main(argv):
-    if len(argv) == 4 and argv[0] == "--app":
-        app(argv[1], argv[2], argv[3])
+    if len(argv) in (4, 5) and argv[0] == "--app":
+        app(*argv[1:])
         return
     if len(argv) == 5 and argv[0] == "--deb":
         deb(argv[1], argv[2], argv[3], argv[4])

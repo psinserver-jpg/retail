@@ -196,12 +196,14 @@ jobs:
             lipo -info "uni/$b"
           done
           python3 scripts/bundle.py uni/installer uni/retail-tray retaild=uni/retaild retail=uni/retail
-          python3 scripts/bundle.py --app image/retail.app uni/installer uni/retail-tray
+          uni/retail-tray --write-icns uni/retail.icns
+          python3 scripts/bundle.py --app image/retail.app uni/installer uni/retail-tray uni/retail.icns
           codesign --force --deep --sign - image/retail.app
           codesign --verify --deep --strict --verbose=2 image/retail.app
-          # Dragged onto Applications as other Mac apps are
-          ln -s /Applications image/Applications
-          hdiutil create -volname retail -srcfolder image -format UDZO -ov plain.dmg
+          # Dragged onto Applications as other Mac apps are, in a window laid out for it
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install --quiet dmgbuild==1.6.5 pillow==11.3.0
+          "$RUNNER_TEMP/py/bin/python" scripts/dmg.py plain.dmg image
           python3 scripts/bundle.py --dmg out/retail-macos.dmg uni/installer plain.dmg
           ls -l out
       # macOS still opens the image with the installer in front, and the
@@ -215,6 +217,9 @@ jobs:
         run: |
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" out/retail-macos.dmg
           test "$(readlink "$RUNNER_TEMP/vol/Applications")" = /Applications
+          test -s "$RUNNER_TEMP/vol/.DS_Store"
+          ls "$RUNNER_TEMP/vol/.background"
+          test -s "$RUNNER_TEMP/vol/retail.app/Contents/Resources/retail.icns"
           mkdir try && ditto "$RUNNER_TEMP/vol/retail.app" try/retail.app
           hdiutil detach "$RUNNER_TEMP/vol"
           cd try
