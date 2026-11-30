@@ -156,7 +156,7 @@ mod imp {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
              <plist version=\"1.0\"><dict>\n\
-             <key>CFBundleExecutable</key><string>retail</string>\n\
+             <key>CFBundleExecutable</key><string>retail-tray</string>\n\
              <key>CFBundleIdentifier</key><string>dev.retail.app</string>\n\
              <key>CFBundleName</key><string>retail</string>\n\
              <key>CFBundleDisplayName</key><string>retail</string>\n\
