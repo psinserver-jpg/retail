@@ -1147,9 +1147,11 @@ mod macos {
     #[test]
     #[ignore = "changes system routing on a disposable macOS machine"]
     fn system_exit_keeps_the_physical_default_route() {
-        use std::net::Ipv4Addr;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
         let physical = default_interface().unwrap();
+        let server: SocketAddr = "198.51.100.23:443".parse().unwrap();
         let device = tun_rs::DeviceBuilder::new()
             .ipv4(Ipv4Addr::new(100, 64, 0, 1), 10, None)
             .build_sync()
@@ -1165,6 +1167,10 @@ mod macos {
         for addr in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(198, 51, 100, 23)] {
             assert_eq!(super::macos_route_interface(addr).as_deref(), Some(tun.as_str()));
         }
+        let control = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        super::bypass(SockRef::from(&control)).unwrap();
+        // Connecting UDP selects a route without sending a packet.
+        control.connect(&server.into()).expect("the bound socket lost the physical route");
 
         drop(exit);
         assert_ne!(
