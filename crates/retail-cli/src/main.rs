@@ -378,8 +378,8 @@ async fn main() -> Result<()> {
     let http = reqwest::Client::builder();
     #[cfg(target_os = "macos")]
     let (http, unix) = match cli.api.parse() {
-        Ok(addr) => match retail_proto::local::macos_socket(addr)? {
-            Some(path) => (http.unix_socket(path), true),
+        Ok(addr) => match retail_proto::local::connect_macos(addr)? {
+            Some((_, path)) => (http.unix_socket(path), true),
             None => (http, false),
         },
         Err(_) => (http, false),

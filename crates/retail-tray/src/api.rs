@@ -404,8 +404,7 @@ impl<T: Read + Write> Stream for T {}
 fn connect(addr: SocketAddr, verify: bool, timeout: Duration) -> Result<Box<dyn Stream>, String> {
     let unavailable = |_| tr("retaild is not running").to_string();
     #[cfg(target_os = "macos")]
-    if let Some(path) = retail_proto::local::macos_socket(addr).map_err(|e| e.to_string())? {
-        let stream = std::os::unix::net::UnixStream::connect(path).map_err(unavailable)?;
+    if let Some((stream, _)) = retail_proto::local::connect_macos(addr).map_err(|e| e.to_string())? {
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
         return Ok(Box::new(stream));

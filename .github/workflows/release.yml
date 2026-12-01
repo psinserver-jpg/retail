@@ -175,7 +175,8 @@ jobs:
   # data for daemons and servers to read (scripts/bundle.py --dmg)
   macos:
     needs: build
-    runs-on: macos-15
+    # Rehearse installation on macOS 27 using the same programs built on macOS 15.
+    runs-on: ${{ github.ref_name == 'release-rehearsal' && 'xcode-27' || 'macos-15' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -242,11 +243,10 @@ jobs:
           curl --fail --silent --show-error --unix-socket /var/run/retail-api-127.0.0.1-41112.sock \
             -H 'X-Retail-Local: 1' http://127.0.0.1/status | jq -e '.prefs.auto_update'
           # An invalid invite still reaches retaild, which rejects it with a 400.
-          code=$(curl --silent --show-error --output "$RUNNER_TEMP/invite-error" --write-out '%{http_code}' \
-            --unix-socket /var/run/retail-api-127.0.0.1-41112.sock -H 'X-Retail-Local: 1' \
-            -H "X-Retail-Token: $(cat '/Library/Application Support/retail-api/token')" \
-            -H 'Content-Type: application/json' --data '{"invite":"invalid"}' http://127.0.0.1/up)
-          test "$code" = 400
+          if error=$("$RUNNER_TEMP/r/bin/retail" up --invite invalid 2>&1); then
+            echo 'accepted an invalid invite'; exit 1
+          fi
+          echo "$error" | grep -q '400 Bad Request'
           # The new transport still requires the control token for writes.
           code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             --unix-socket /var/run/retail-api-127.0.0.1-41112.sock -H 'X-Retail-Local: 1' \

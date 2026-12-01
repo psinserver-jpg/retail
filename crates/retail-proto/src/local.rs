@@ -45,6 +45,24 @@ pub fn macos_socket(addr: std::net::SocketAddr) -> std::io::Result<Option<PathBu
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn connect_macos(
+    addr: std::net::SocketAddr,
+) -> std::io::Result<Option<(std::os::unix::net::UnixStream, PathBuf)>> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    use std::os::unix::net::UnixStream;
+
+    let Some(path) = macos_socket(addr)? else {
+        return Ok(None);
+    };
+    match UnixStream::connect(&path) {
+        Ok(stream) => Ok(Some((stream, path))),
+        // A killed daemon can leave the socket file behind.
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn token_path() -> PathBuf {
     if let Some(p) = std::env::var_os("RETAIL_API_TOKEN_FILE") {
         return PathBuf::from(p);

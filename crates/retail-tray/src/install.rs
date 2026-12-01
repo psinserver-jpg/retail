@@ -572,7 +572,8 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
     }
 }
 
-/// Stops the installed tray, including copies running in other login sessions.
+/// Stops the installing user's tray. Other sessions restart their own trays
+/// when they see the executable has been replaced.
 #[cfg(target_os = "macos")]
 fn stop_installed_tray(paths: &[PathBuf]) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
@@ -583,8 +584,14 @@ fn stop_installed_tray(paths: &[PathBuf]) -> Result<(), String> {
         let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
         len > 0 && paths.iter().any(|p| p.as_os_str().as_bytes() == &path[..len as usize])
     };
+    // SAFETY: geteuid has no preconditions.
+    let uid = std::env::var("RETAIL_INSTALL_UID")
+        .or_else(|_| std::env::var("SUDO_UID"))
+        .ok()
+        .and_then(|uid| uid.parse::<libc::uid_t>().ok())
+        .unwrap_or_else(|| unsafe { libc::geteuid() });
     let out = std::process::Command::new("/usr/bin/pgrep")
-        .args(["-x", "retail-tray"])
+        .args(["-u", &uid.to_string(), "-x", "retail-tray"])
         .output()
         .map_err(|e| format!("finding the running retail app: {e}"))?;
     if !out.status.success() && out.status.code() != Some(1) {
@@ -1165,8 +1172,10 @@ fn elevate(me: &Path, o: &Opts) -> Result<i32, String> {
 
 #[cfg(target_os = "macos")]
 fn elevate(me: &Path, o: &Opts) -> Result<i32, String> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
     let mut cmd = format!(
-        "'{}' --install",
+        "RETAIL_INSTALL_UID={uid} '{}' --install",
         me.display().to_string().replace('\'', "'\\''")
     );
     for a in o.forward() {
