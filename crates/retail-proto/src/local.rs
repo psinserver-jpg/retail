@@ -17,7 +17,7 @@ pub const ADMIN_HEADER: &str = "x-retail-admin";
 pub fn macos_socket_path(addr: std::net::SocketAddr) -> Option<PathBuf> {
     addr.ip()
         .is_loopback()
-        .then(|| PathBuf::from(format!("/var/run/retail-api-{}-{}.sock", addr.ip(), addr.port())))
+        .then(|| PathBuf::from(format!("/private/var/retail/api-{}-{}.sock", addr.ip(), addr.port())))
 }
 
 /// Older daemons and unprivileged development instances still use TCP.

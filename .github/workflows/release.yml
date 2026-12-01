@@ -240,7 +240,8 @@ jobs:
           # check must find root's socket, and the admin group may control retail
           "$RUNNER_TEMP/r/bin/retail" set --auto-update false
           "$RUNNER_TEMP/r/bin/retail" set --auto-update true
-          curl --fail --silent --show-error --unix-socket /var/run/retail-api-127.0.0.1-41112.sock \
+          socket=/private/var/retail/api-127.0.0.1-41112.sock
+          curl --fail --silent --show-error --unix-socket "$socket" \
             -H 'X-Retail-Local: 1' http://127.0.0.1/status | jq -e '.prefs.auto_update'
           # An invalid invite still reaches retaild, which rejects it with a 400.
           if error=$("$RUNNER_TEMP/r/bin/retail" up --invite invalid 2>&1); then
@@ -249,7 +250,7 @@ jobs:
           echo "$error" | grep -q '400 Bad Request'
           # The new transport still requires the control token for writes.
           code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
-            --unix-socket /var/run/retail-api-127.0.0.1-41112.sock -H 'X-Retail-Local: 1' \
+            --unix-socket "$socket" -H 'X-Retail-Local: 1' \
             -H 'Content-Type: application/json' --data '{"auto_update":false}' http://127.0.0.1/prefs)
           test "$code" = 403
           sudo pkill -f "$RUNNER_TEMP/r/bin/retaild"
