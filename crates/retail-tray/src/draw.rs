@@ -69,6 +69,17 @@ pub fn with_alpha(c: Color, a: f32) -> Color {
     c
 }
 
+pub fn mix(from: Color, to: Color, amount: f32) -> Color {
+    let keep = 1.0 - amount;
+    Color::from_rgba(
+        from.red() * keep + to.red() * amount,
+        from.green() * keep + to.green() * amount,
+        from.blue() * keep + to.blue() * amount,
+        from.alpha() * keep + to.alpha() * amount,
+    )
+    .unwrap_or(to)
+}
+
 pub fn shade(c: Color, f: f32) -> Color {
     Color::from_rgba(
         (c.red() * f).min(1.0),

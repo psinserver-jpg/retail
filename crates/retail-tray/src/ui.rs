@@ -7,7 +7,7 @@ use retail_proto::Key;
 use retail_proto::api::{BackendState, FailReason, PeerStatus, StatusResponse, UpdateStage};
 use tiny_skia::{Color, Pixmap, Rect};
 
-use crate::draw::{Canvas, Theme, contains, shade, with_alpha};
+use crate::draw::{Canvas, Theme, contains, mix, shade, with_alpha};
 use crate::i18n::{tr, trf};
 use crate::text::{Fonts, Weight};
 
@@ -24,6 +24,12 @@ const NOTE_H: f32 = 84.0;
 const MENU_ITEM_H: f32 = 34.0;
 const MENU_W: f32 = 200.0;
 const BANNER_H: f32 = 66.0;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const SWITCH_DURATION: Duration = Duration::from_millis(160);
+const MENU_DURATION: Duration = Duration::from_millis(140);
+const MENU_TRAVEL: f32 = 6.0;
+const TOAST_DURATION: Duration = Duration::from_millis(1500);
+const PENDING_DURATION: Duration = Duration::from_secs(8);
 /// Handshakes older than this show in a device's row (keys renew every 120 s)
 const STALE_HANDSHAKE: u64 = 180;
 
@@ -180,6 +186,28 @@ struct MenuItem {
     action: Action,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PopupMenu {
+    Gear,
+    Device(Key),
+}
+
+#[derive(Clone, Copy)]
+struct Motion {
+    from: f32,
+    to: f32,
+    started: Instant,
+    duration: Duration,
+}
+
+impl Motion {
+    fn value(self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started);
+        let progress = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).min(1.0);
+        self.to + (self.from - self.to) * (1.0 - progress).powi(3)
+    }
+}
+
 pub struct Ui {
     pub view: View,
     pub dark: bool,
@@ -197,6 +225,10 @@ pub struct Ui {
     pub gear: bool,
     pub daemon: DaemonWait,
     regions: Vec<(Rect, Action)>,
+    animations: bool,
+    switch_motion: Option<Motion>,
+    menu_motion: Option<(PopupMenu, Instant)>,
+    next_frame: Option<Instant>,
 }
 
 impl Ui {
@@ -213,7 +245,18 @@ impl Ui {
             gear: false,
             daemon: DaemonWait::default(),
             regions: Vec::new(),
+            animations: false,
+            switch_motion: None,
+            menu_motion: None,
+            next_frame: None,
         }
+    }
+
+    pub fn set_animations(&mut self, enabled: bool) {
+        self.animations = enabled;
+        self.switch_motion = None;
+        self.menu_motion = None;
+        self.next_frame = None;
     }
 
     fn status(&self) -> Option<&StatusResponse> {
@@ -228,11 +271,54 @@ impl Ui {
             .is_some_and(|s| s.state == BackendState::Running)
     }
 
-    fn toggle_state(&self) -> bool {
-        match self.pending {
-            Some((target, at)) if at.elapsed() < Duration::from_secs(8) => target,
-            _ => self.is_running(),
+    fn switch_position(&mut self, enabled: bool, now: Instant) -> f32 {
+        let on = self.pending.map_or_else(|| self.is_running(), |(on, _)| on);
+        let to = if on { 1.0 } else { 0.0 };
+        let motion = match self.switch_motion.filter(|_| self.animations && enabled) {
+            Some(motion) if motion.to == to => motion,
+            previous => Motion {
+                from: previous.map_or(to, |motion| motion.value(now)),
+                to,
+                started: now,
+                duration: SWITCH_DURATION,
+            },
+        };
+        self.switch_motion = Some(motion);
+        self.sample_motion(motion, now)
+    }
+
+    fn menu_offset(&mut self, now: Instant) -> f32 {
+        let menu = self
+            .menu
+            .map(PopupMenu::Device)
+            .or(self.gear.then_some(PopupMenu::Gear));
+        let Some(menu) = menu.filter(|_| self.animations) else {
+            self.menu_motion = None;
+            return 0.0;
+        };
+        let started = match self.menu_motion {
+            Some((open, started)) if open == menu => started,
+            _ => now,
+        };
+        self.menu_motion = Some((menu, started));
+        self.sample_motion(
+            Motion {
+                from: MENU_TRAVEL,
+                to: 0.0,
+                started,
+                duration: MENU_DURATION,
+            },
+            now,
+        )
+    }
+
+    fn sample_motion(&mut self, motion: Motion, now: Instant) -> f32 {
+        let end = motion.started + motion.duration;
+        if motion.from != motion.to && now < end {
+            let frame = (now + FRAME_INTERVAL).min(end);
+            self.next_frame = Some(self.next_frame.map_or(frame, |next| next.min(frame)));
         }
+        motion.value(now)
     }
 
     pub fn height(&self) -> f32 {
@@ -264,12 +350,13 @@ impl Ui {
     }
 
     pub fn needs_timer(&self) -> Option<Instant> {
-        let toast = self
-            .toast
-            .as_ref()
-            .map(|(_, at)| *at + Duration::from_millis(1500));
-        let pending = self.pending.map(|(_, at)| at + Duration::from_secs(8));
-        toast.into_iter().chain(pending).min()
+        let toast = self.toast.as_ref().map(|(_, at)| *at + TOAST_DURATION);
+        let pending = self.pending.map(|(_, at)| at + PENDING_DURATION);
+        toast
+            .into_iter()
+            .chain(pending)
+            .chain(self.next_frame)
+            .min()
     }
 
     pub fn action_at(&self, x: f32, y: f32) -> Option<Action> {
@@ -299,14 +386,26 @@ impl Ui {
         self.cursor.is_some_and(|(x, y)| contains(r, x, y))
     }
 
-    pub fn render(&mut self, fonts: &Fonts, pix: &mut Pixmap, scale: f32) {
+    pub fn render(&mut self, fonts: &Fonts, pix: &mut Pixmap, scale: f32, now: Instant) {
         if self
             .toast
             .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(1500))
+            .is_some_and(|(_, at)| now >= *at + TOAST_DURATION)
         {
             self.toast = None;
         }
+        if self
+            .pending
+            .is_some_and(|(_, at)| now >= at + PENDING_DURATION)
+        {
+            self.pending = None;
+        }
+        self.next_frame = None;
+        let enabled = self
+            .status()
+            .is_some_and(|s| s.state != BackendState::NeedsLogin && s.server.is_some());
+        let switch = self.switch_position(enabled, now);
+        let menu_offset = self.menu_offset(now);
         let t = Theme::new(self.dark);
         let mut c = Canvas { pix, fonts, scale };
         self.regions.clear();
@@ -327,7 +426,7 @@ impl Ui {
             t.border,
         );
 
-        self.header(&mut c, &t);
+        self.header(&mut c, &t, enabled, switch);
         let mut y = HEADER_H;
         if self.banner_h() > 0.0
             && let View::Status(s) = self.view.clone()
@@ -391,7 +490,7 @@ impl Ui {
             }
             View::Status(s) => {
                 y = self.device_card(&mut c, &t, &s, y + 4.0);
-                y = self.devices(&mut c, &t, &s, y + 8.0);
+                y = self.devices(&mut c, &t, &s, y + 8.0, menu_offset);
                 if let Some((err, hint)) = &error_text(&s) {
                     let h = if hint.is_some() { 52.0 } else { 36.0 };
                     c.fill_rrect(
@@ -425,7 +524,7 @@ impl Ui {
                 }
             }
         }
-        self.footer(&mut c, &t, h);
+        self.footer(&mut c, &t, h, menu_offset);
     }
 
     fn banner(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
@@ -483,7 +582,7 @@ impl Ui {
         self.regions.push((r, Action::Update));
     }
 
-    fn header(&mut self, c: &mut Canvas, t: &Theme) {
+    fn header(&mut self, c: &mut Canvas, t: &Theme, enabled: bool, switch: f32) {
         let (lx, ly) = (PAD, 22.0);
         let logo = if self.is_running() { t.accent } else { t.gray };
         c.fill_rrect(lx, ly, 28.0, 28.0, 8.0, logo);
@@ -529,12 +628,8 @@ impl Ui {
             },
         };
         let label = match self.pending {
-            Some((true, at)) if at.elapsed() < Duration::from_secs(8) && !self.is_running() => {
-                tr("Connecting…")
-            }
-            Some((false, at)) if at.elapsed() < Duration::from_secs(8) && self.is_running() => {
-                tr("Disconnecting…")
-            }
+            Some((true, _)) if !self.is_running() => tr("Connecting…"),
+            Some((false, _)) if self.is_running() => tr("Disconnecting…"),
             _ => label,
         };
         c.circle(lx + 44.0, 50.0, 3.5, color);
@@ -548,19 +643,13 @@ impl Ui {
             Some(WIDTH - lx - 52.0 - 80.0),
         );
 
-        let enabled = self
-            .status()
-            .is_some_and(|s| s.state != BackendState::NeedsLogin && s.server.is_some());
-        let on = self.toggle_state();
         let (tw, th) = (46.0, 26.0);
         let (tx, ty) = (WIDTH - PAD - tw, 23.0);
         let r = Rect::from_xywh(tx - 6.0, ty - 6.0, tw + 12.0, th + 12.0).unwrap();
         let track = if !enabled {
             with_alpha(t.gray, 0.5)
-        } else if on {
-            t.accent
         } else {
-            t.gray
+            mix(t.gray, t.accent, switch)
         };
         let track = if enabled && self.hovered(&r) {
             shade(track, if self.dark { 1.12 } else { 0.92 })
@@ -568,11 +657,7 @@ impl Ui {
             track
         };
         c.fill_rrect(tx, ty, tw, th, th / 2.0, track);
-        let kx = if on {
-            tx + tw - th / 2.0
-        } else {
-            tx + th / 2.0
-        };
+        let kx = tx + th / 2.0 + (tw - th) * switch;
         c.circle(kx, ty + th / 2.0, th / 2.0 - 3.0, t.knob);
         if enabled {
             self.regions.push((r, Action::Toggle));
@@ -647,7 +732,14 @@ impl Ui {
         y + CARD_H
     }
 
-    fn devices(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) -> f32 {
+    fn devices(
+        &mut self,
+        c: &mut Canvas,
+        t: &Theme,
+        s: &StatusResponse,
+        y: f32,
+        menu_offset: f32,
+    ) -> f32 {
         let online = s.peers.iter().filter(|p| p.online).count();
         c.text(
             tr("Devices"),
@@ -801,7 +893,7 @@ impl Ui {
             y += ROW_H;
         }
         if let Some((p, top)) = menu_at {
-            self.device_menu(c, t, s, &p, top);
+            self.device_menu(c, t, s, &p, top, menu_offset);
         }
         if s.peers.len() > MAX_ROWS {
             let track_h = MAX_ROWS as f32 * ROW_H - 8.0;
@@ -829,6 +921,7 @@ impl Ui {
         s: &StatusResponse,
         p: &PeerStatus,
         top: f32,
+        offset: f32,
     ) {
         let mut items = vec![MenuItem {
             label: tr("Copy IP address").into(),
@@ -867,9 +960,10 @@ impl Ui {
         let h = items.len() as f32 * MENU_ITEM_H + 8.0;
         let x = WIDTH - PAD - MENU_W;
         let y = if top + h > self.height() - FOOTER_H {
-            top - 36.0 - h
+            top - 36.0 - h + offset
         } else {
-            top
+            // Only the menu padding can overlap its opener as it moves down.
+            top - offset.min(4.0)
         };
         c.fill_rrect(
             x,
@@ -956,7 +1050,7 @@ impl Ui {
         below
     }
 
-    fn footer(&mut self, c: &mut Canvas, t: &Theme, h: f32) {
+    fn footer(&mut self, c: &mut Canvas, t: &Theme, h: f32, menu_offset: f32) {
         let y = h - FOOTER_H;
         c.hline(0.0, WIDTH, y + 0.5, t.border);
         let left = match (&self.toast, self.status().and_then(|s| s.server.as_deref())) {
@@ -998,7 +1092,7 @@ impl Ui {
         );
         self.regions.push((b, Action::Gear));
         if self.gear {
-            self.gear_menu(c, t, y);
+            self.gear_menu(c, t, y + menu_offset);
         }
     }
 

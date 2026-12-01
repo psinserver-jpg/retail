@@ -220,6 +220,7 @@ impl App {
 
     fn show_popup(&mut self, anchor: Anchor) {
         let Some(p) = &self.popup else { return };
+        self.ui.set_animations(popup_animations_enabled());
         let size =
             LogicalSize::new(ui::WIDTH as f64, self.ui.height() as f64).to_physical(p.scale());
         let _ = p.window.request_inner_size(size);
@@ -239,6 +240,7 @@ impl App {
         }
         self.ui.cursor = None;
         self.ui.gear = false;
+        self.ui.set_animations(false);
         self.hidden_at = Some(Instant::now());
         self.update_poll_rate();
     }
@@ -249,8 +251,9 @@ impl App {
         }
         let (ui, fonts) = (&mut self.ui, &self.fonts);
         let h = ui.height();
+        let now = Instant::now();
         if let Some(p) = &mut self.popup {
-            p.present(ui::WIDTH, h, |pix, scale| ui.render(fonts, pix, scale));
+            p.present(ui::WIDTH, h, |pix, scale| ui.render(fonts, pix, scale, now));
         }
     }
 
@@ -1503,33 +1506,72 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        // Wake up to expire the toast, a stale pending toggle, or an armed
-        // confirmation button
-        let popup = self.ui.needs_timer().filter(|_| self.popup_visible());
-        let logout = self
+        let now = Instant::now();
+        let popup = self.popup_visible();
+        if popup && self.ui.needs_timer().is_some_and(|at| now >= at) {
+            self.redraw_popup();
+        }
+        // A surface that could not render can still have the expired deadline.
+        let popup_deadline = self.ui.needs_timer().filter(|&at| popup && at > now);
+
+        // Confirmation deadlines are one-shot, like the popup's toast timer.
+        let confirmation = Duration::from_secs(4);
+        let expired = |at: &mut Instant| now >= *at + confirmation;
+        if self.settings.confirm_logout.take_if(expired).is_some() {
+            self.redraw_settings();
+        }
+        let stop = self.dashboard.confirm_stop.take_if(expired).is_some();
+        let remove = self
+            .dashboard
+            .confirm_remove
+            .take_if(|(_, at)| expired(at))
+            .is_some();
+        if stop || remove {
+            self.redraw_dashboard();
+        }
+        let confirmation_deadline = self
             .settings
             .confirm_logout
-            .map(|t| t + Duration::from_secs(4))
-            .filter(|_| self.settings_win.is_some());
-        let dash = self
-            .dashboard
-            .confirm_stop
-            .or(self.dashboard.confirm_remove.map(|(_, t)| t));
-        let dash = dash
-            .map(|t| t + Duration::from_secs(4))
-            .filter(|_| self.dashboard_win.is_some());
-        match popup.into_iter().chain(logout).chain(dash).min() {
-            Some(at) => {
-                if Instant::now() >= at {
-                    self.redraw_all();
-                }
-                el.set_control_flow(ControlFlow::WaitUntil(
-                    at.max(Instant::now() + Duration::from_millis(50)),
-                ));
-            }
-            None => el.set_control_flow(ControlFlow::Wait),
-        }
+            .into_iter()
+            .chain(self.dashboard.confirm_stop)
+            .chain(self.dashboard.confirm_remove.map(|(_, at)| at))
+            .min()
+            .map(|at| at + confirmation);
+        let deadline = popup_deadline
+            .into_iter()
+            .chain(confirmation_deadline)
+            .min();
+        el.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
+}
+
+#[cfg(windows)]
+fn popup_animations_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+
+    let mut enabled = 0;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes a BOOL to this valid out pointer.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    ok != 0 && enabled != 0
+}
+
+#[cfg(target_os = "macos")]
+fn popup_animations_enabled() -> bool {
+    !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn popup_animations_enabled() -> bool {
+    true
 }
 
 /// Positions the popup next to the tray icon, inside the icon's monitor:
@@ -2163,7 +2205,7 @@ mod preview {
             ui.cursor = Some((150.0, 72.0 + 4.0 + 64.0 + 8.0 + 36.0 + 52.0 + 20.0));
         }
         save(out, crate::ui::WIDTH, ui.height(), |pix, s| {
-            ui.render(&fonts, pix, s)
+            ui.render(&fonts, pix, s, std::time::Instant::now())
         })
     }
 
@@ -2460,5 +2502,90 @@ mod preview {
         let mut pix = Pixmap::new((w * scale) as u32, (h * scale) as u32).ok_or("bad size")?;
         render(&mut pix, scale);
         pix.save_png(out).map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::time::{Duration, Instant};
+
+        use tiny_skia::Color;
+
+        use super::*;
+        use crate::ui::{Action, WIDTH};
+
+        #[test]
+        fn switch_starts_from_its_previous_position() {
+            let fonts = Fonts::load().unwrap();
+            let mut ui = Ui::new(false);
+            ui.view = sample("stopped");
+            let mut frame = Pixmap::new(WIDTH as u32, ui.height() as u32).unwrap();
+            let start = Instant::now();
+            ui.set_animations(true);
+            ui.render(&fonts, &mut frame, 1.0, start);
+            assert_eq!(ui.needs_timer(), None);
+
+            ui.pending = Some((true, start));
+            ui.render(&fonts, &mut frame, 1.0, start);
+
+            let white = Color::WHITE.to_color_u8();
+            assert_eq!(frame.pixel(291, 36).unwrap().demultiply(), white);
+            assert_ne!(frame.pixel(311, 36).unwrap().demultiply(), white);
+            assert!(ui.needs_timer().unwrap() < start + Duration::from_millis(30));
+
+            ui.render(&fonts, &mut frame, 1.0, start + Duration::from_millis(200));
+            assert_eq!(frame.pixel(311, 36).unwrap().demultiply(), white);
+            assert_eq!(ui.needs_timer(), Some(start + Duration::from_secs(8)));
+
+            ui.render(&fonts, &mut frame, 1.0, start + Duration::from_secs(8));
+            assert_eq!(frame.pixel(311, 36).unwrap().demultiply(), white);
+            ui.render(&fonts, &mut frame, 1.0, start + Duration::from_millis(8200));
+            assert_eq!(frame.pixel(291, 36).unwrap().demultiply(), white);
+            assert_eq!(ui.needs_timer(), None);
+        }
+
+        #[test]
+        fn gear_menu_moves_its_hit_targets_with_the_drawing() {
+            let fonts = Fonts::load().unwrap();
+            let mut ui = Ui::new(false);
+            ui.view = sample("stopped");
+            let mut frame = Pixmap::new(WIDTH as u32, ui.height() as u32).unwrap();
+            let start = Instant::now();
+            ui.set_animations(true);
+            ui.render(&fonts, &mut frame, 1.0, start);
+
+            ui.gear = true;
+            ui.render(&fonts, &mut frame, 1.0, start);
+
+            // Three menu rows, eight pixels of padding, and a 48-pixel footer.
+            let menu_top = ui.height() - 48.0 - 110.0 + 4.0;
+            assert_eq!(ui.action_at(300.0, menu_top + 6.0), Some(Action::Gear));
+
+            ui.render(&fonts, &mut frame, 1.0, start + Duration::from_millis(200));
+            assert_eq!(
+                ui.action_at(300.0, menu_top + 6.0),
+                Some(Action::OpenServer)
+            );
+            assert_eq!(ui.needs_timer(), None);
+        }
+
+        #[test]
+        fn reduced_motion_finishes_the_switch_immediately() {
+            let fonts = Fonts::load().unwrap();
+            let mut ui = Ui::new(false);
+            ui.view = sample("stopped");
+            let mut frame = Pixmap::new(WIDTH as u32, ui.height() as u32).unwrap();
+            let now = Instant::now();
+            ui.set_animations(false);
+            ui.render(&fonts, &mut frame, 1.0, now);
+
+            ui.pending = Some((true, now));
+            ui.render(&fonts, &mut frame, 1.0, now);
+
+            assert_eq!(
+                frame.pixel(311, 36).unwrap().demultiply(),
+                Color::WHITE.to_color_u8()
+            );
+            assert_eq!(ui.needs_timer(), Some(now + Duration::from_secs(8)));
+        }
     }
 }
