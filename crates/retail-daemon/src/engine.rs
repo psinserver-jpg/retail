@@ -3474,7 +3474,13 @@ fn local_endpoints(port: u16, ipv6: bool) -> Vec<SocketAddr> {
     let mut eps: Vec<SocketAddr> = ifaces
         .into_iter()
         .map(|i| i.ip())
-        .filter(|ip| usable_ip(*ip) && (ip.is_ipv4() || ipv6))
+        .filter(|ip| {
+            #[cfg(target_os = "macos")]
+            if *ip == IpAddr::V6(crate::exit::MACOS_EXIT_IPV6_ADDR) {
+                return false;
+            }
+            usable_ip(*ip) && (ip.is_ipv4() || ipv6)
+        })
         .map(|ip| SocketAddr::new(ip, port))
         .collect();
     eps.sort();

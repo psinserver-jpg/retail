@@ -44,6 +44,9 @@ static BYPASS_IFINDEX: AtomicU32 = AtomicU32::new(0);
 static BYPASS_V4: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "macos")]
 static BYPASS_V6: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "macos")]
+pub const MACOS_EXIT_IPV6_ADDR: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xfd72, 0x6574, 0x6169, 0x6c00, 0, 0, 0, 1);
 
 /// Call before `connect`/`bind`. On Windows and macOS it also works on a live
 /// socket.
@@ -380,7 +383,7 @@ impl ClientRoutes {
             &[
                 &self.tun,
                 "inet6",
-                macos::EXIT_IPV6_ADDR,
+                &MACOS_EXIT_IPV6_ADDR.to_string(),
                 "prefixlen",
                 "128",
                 "alias",
@@ -418,7 +421,12 @@ impl ClientRoutes {
         if self.ipv6_alias {
             run_quiet(
                 "/sbin/ifconfig",
-                &[&self.tun, "inet6", macos::EXIT_IPV6_ADDR, "-alias"],
+                &[
+                    &self.tun,
+                    "inet6",
+                    &MACOS_EXIT_IPV6_ADDR.to_string(),
+                    "-alias",
+                ],
             );
         }
         BYPASS_V4.store(0, Ordering::Relaxed);
@@ -1151,8 +1159,6 @@ mod tests {
 mod macos {
     use std::io;
 
-    pub(super) const EXIT_IPV6_ADDR: &str = "fd72:6574:6169:6c00::1";
-
     // XNU can look up an interface-bound socket's fallback route by the zero
     // destination key. A tunnel route starting at zero can hide that default.
     pub(super) const EXIT_V4: [&str; 8] = [
@@ -1185,11 +1191,15 @@ mod macos {
             .output()?;
         let message = String::from_utf8_lossy(&out.stdout);
         let errors = String::from_utf8_lossy(&out.stderr);
+        let network = prefix
+            .split_once('/')
+            .map_or(prefix, |(network, _)| network);
         // route can exit successfully after a rejected routing socket request.
         anyhow::ensure!(
             out.status.success()
                 && errors.is_empty()
-                && message.trim() == format!("add net {prefix}: gateway {tun}"),
+                && (message.trim() == format!("add net {network}: gateway {tun}")
+                    || message.trim() == format!("add net {prefix}: gateway {tun}")),
             "adding macOS exit route {prefix} on {tun}: {}{}",
             message.trim(),
             errors.trim()
