@@ -17,19 +17,18 @@ pub struct Ipv4Net {
     len: u8,
 }
 
-fn mask(len: u8) -> u32 {
-    if len == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(len))
-    }
+const fn mask(len: u8) -> u32 {
+    if len == 0 { 0 } else { u32::MAX << (32 - len) }
 }
 
 impl Ipv4Net {
     /// Clears host bits; `None` if `len` is over 32
-    pub fn new(addr: Ipv4Addr, len: u8) -> Option<Self> {
-        (len <= 32).then(|| Ipv4Net {
-            addr: Ipv4Addr::from(u32::from(addr) & mask(len)),
+    pub const fn new(addr: Ipv4Addr, len: u8) -> Option<Self> {
+        if len > 32 {
+            return None;
+        }
+        Some(Ipv4Net {
+            addr: Ipv4Addr::from_bits(addr.to_bits() & mask(len)),
             len,
         })
     }
@@ -54,11 +53,17 @@ impl Ipv4Net {
     /// internet (that is what exit nodes do), and nothing of retail's own
     /// range or addresses that never leave a machine or link
     pub fn check_route(&self) -> Result<(), String> {
+        self.check_route_for(crate::mesh::DEFAULT_CIDR)
+    }
+
+    pub fn check_route_for(&self, mesh: Self) -> Result<(), String> {
         if self.len == 0 {
             return Err("0.0.0.0/0 is the whole internet: offer an exit node instead".into());
         }
-        let reserved: [(&str, [u8; 4], u8); 6] = [
-            ("retail's own addresses", [100, 64, 0, 0], 10),
+        if self.overlaps(&mesh) {
+            return Err(format!("{self} overlaps retail's own addresses ({mesh})"));
+        }
+        let reserved: [(&str, [u8; 4], u8); 5] = [
             ("loopback", [127, 0, 0, 0], 8),
             ("\"this network\"", [0, 0, 0, 0], 8),
             ("link-local", [169, 254, 0, 0], 16),

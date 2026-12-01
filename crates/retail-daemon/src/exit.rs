@@ -302,22 +302,22 @@ impl Drop for ClientRoutes {
 /// forwarding is host-wide, so only flows the mesh started may go out into
 /// the tunnel, and nobody off the tunnel may claim a mesh address
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn macos_pf_rules(tun: &str, routes: &[(Ipv4Net, String)]) -> String {
+fn macos_pf_rules(tun: &str, mesh: Ipv4Net, routes: &[(Ipv4Net, String)]) -> String {
     let mut rules = String::new();
     for (r, iface) in routes {
         rules.push_str(&format!(
-            "nat on {iface} inet from 100.64.0.0/10 to {r} -> ({iface})\n"
+            "nat on {iface} inet from {mesh} to {r} -> ({iface})\n"
         ));
     }
     rules.push_str(&format!(
-        "block drop in quick on ! {tun} inet from 100.64.0.0/10 to any\n"
+        "block drop in quick on ! {tun} inet from {mesh} to any\n"
     ));
     rules.push_str(&format!(
-        "pass in quick on {tun} inet from 100.64.0.0/10 to any keep state\n"
+        "pass in quick on {tun} inet from {mesh} to any keep state\n"
     ));
     // Replies to the flows above match their state and never reach this
     rules.push_str(&format!(
-        "block drop out quick on {tun} inet from ! 100.64.0.0/10 to any\n"
+        "block drop out quick on {tun} inet from ! {mesh} to any\n"
     ));
     rules
 }
@@ -327,6 +327,7 @@ pub struct Gateway {
     tun: String,
     #[allow(dead_code)]
     tun_index: u32,
+    mesh: Ipv4Net,
     #[allow(dead_code)]
     restore_forwarding: bool,
     exit: bool,
@@ -349,10 +350,11 @@ const PRIVATE: [&str; 6] = [
 ];
 
 impl Gateway {
-    pub fn new(tun: &str, tun_index: u32, userspace: Userspace) -> Self {
+    pub fn new(tun: &str, tun_index: u32, mesh: Ipv4Net, userspace: Userspace) -> Self {
         Gateway {
             tun: tun.to_string(),
             tun_index,
+            mesh,
             restore_forwarding: false,
             exit: false,
             routes: Vec::new(),
@@ -412,6 +414,7 @@ impl Gateway {
         }
         let tun = self.tun.clone();
         let tun = tun.as_str();
+        let mesh = self.mesh.to_string();
         let routes: Vec<String> = self.routes.iter().map(|r| r.to_string()).collect();
         let ipt = |args: &[&str]| run("iptables", args);
         // First in FORWARD because Docker and firewalls often set DROP
@@ -453,7 +456,7 @@ impl Gateway {
                 "-A",
                 "RETAIL-NAT",
                 "-s",
-                "100.64.0.0/10",
+                &mesh,
                 "!",
                 "-o",
                 tun,
@@ -468,7 +471,7 @@ impl Gateway {
                     "-A",
                     "RETAIL-NAT",
                     "-s",
-                    "100.64.0.0/10",
+                    &mesh,
                     "-d",
                     net,
                     "!",
@@ -530,8 +533,9 @@ impl Gateway {
         let script = format!(
             "$ErrorActionPreference='Stop'; \
              Set-NetIPInterface -InterfaceIndex {idx} -Forwarding Enabled; \
-             New-NetNat -Name retail-exit -InternalIPInterfaceAddressPrefix 100.64.0.0/10 | Out-Null",
-            idx = self.tun_index
+             New-NetNat -Name retail-exit -InternalIPInterfaceAddressPrefix {mesh} | Out-Null",
+            idx = self.tun_index,
+            mesh = self.mesh,
         );
         run(
             "powershell",
@@ -575,7 +579,7 @@ impl Gateway {
         run_with_input(
             "pfctl",
             &["-a", PF_ANCHOR, "-f", "-"],
-            &macos_pf_rules(&self.tun, &out),
+            &macos_pf_rules(&self.tun, self.mesh, &out),
         )?;
         // Enabling pf takes a reference, released at cleanup, so pf stays as
         // it was for everything else
@@ -1174,11 +1178,15 @@ mod macos {
         assert_eq!(lookup("default").as_deref(), Some(uplink_name.as_str()));
 
         let device = tun_rs::DeviceBuilder::new()
-            .ipv4(Ipv4Addr::new(100, 64, 0, 1), 10, None)
+            .ipv4(Ipv4Addr::new(10, 23, 42, 1), 24, None)
             .build_sync()
             .unwrap();
         let tun = device.name().unwrap();
         let exit = super::ClientRoutes::activate(&tun, 0).unwrap();
+        assert_eq!(
+            super::macos_route_interface(Ipv4Addr::new(10, 23, 42, 2)).as_deref(),
+            Some(tun.as_str())
+        );
         for addr in ["2001:db8::1", "64:ff9b::c633:6417", "64:ff9b:1::1"] {
             assert_eq!(
                 lookup(addr).as_deref(),
@@ -1215,15 +1223,16 @@ mod pf_tests {
     fn macos_router_lets_only_mesh_flows_into_the_tunnel() {
         let rules = macos_pf_rules(
             "utun5",
+            "10.23.42.0/24".parse().unwrap(),
             &[("192.168.1.0/24".parse().unwrap(), "en0".to_string())],
         );
         let lines: Vec<&str> = rules.lines().collect();
         assert_eq!(
-            lines[0], "nat on en0 inet from 100.64.0.0/10 to 192.168.1.0/24 -> (en0)",
+            lines[0], "nat on en0 inet from 10.23.42.0/24 to 192.168.1.0/24 -> (en0)",
             "translation comes first, as pf requires"
         );
-        assert!(lines.contains(&"block drop in quick on ! utun5 inet from 100.64.0.0/10 to any"));
-        assert!(lines.contains(&"block drop out quick on utun5 inet from ! 100.64.0.0/10 to any"));
+        assert!(lines.contains(&"block drop in quick on ! utun5 inet from 10.23.42.0/24 to any"));
+        assert!(lines.contains(&"block drop out quick on utun5 inet from ! 10.23.42.0/24 to any"));
         let pass = lines
             .iter()
             .position(|l| l.starts_with("pass in quick on utun5"))

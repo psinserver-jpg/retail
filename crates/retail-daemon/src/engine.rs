@@ -21,8 +21,9 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use rand::RngCore;
 use retail_proto::api::{NetMap, Node, PathReason, PeerStatus};
+use retail_proto::mesh;
 use retail_proto::route::Ipv4Net;
-use retail_proto::{Key, TUN_MTU, in_mesh, stun};
+use retail_proto::{Key, TUN_MTU, stun};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
@@ -319,9 +320,9 @@ impl PeerInfo {
     }
 
     /// `here_public`: this device knows a public address of its own
-    fn path_reason(&self, here_public: bool) -> PathReason {
+    fn path_reason(&self, here_public: bool, mesh: Ipv4Net) -> PathReason {
         if let Some(ep) = self.direct_ok() {
-            return if public_ip(ep.ip()) {
+            return if public_ip(ep.ip(), mesh) {
                 PathReason::Internet
             } else {
                 PathReason::Lan
@@ -337,7 +338,7 @@ impl PeerInfo {
             PathReason::Connecting
         } else if !here_public {
             PathReason::UdpBlockedHere
-        } else if !self.candidates.iter().any(|a| public_ip(a.ip())) {
+        } else if !self.candidates.iter().any(|a| public_ip(a.ip(), mesh)) {
             PathReason::PeerNoAddress
         } else {
             PathReason::PunchFailed
@@ -558,11 +559,13 @@ impl Peer {
 
     fn allowed_src<'a>(
         &self,
+        mesh: Ipv4Net,
         routes: &'a [Ipv4Net],
         foreign: &'a [Ipv4Net],
     ) -> crate::crypto::AllowedSrc<'a> {
         crate::crypto::AllowedSrc {
             ip: self.ip(),
+            mesh,
             internet: self.is_exit.load(Ordering::Relaxed),
             routes,
             foreign,
@@ -803,10 +806,13 @@ pub struct Engine {
     private: StaticSecret,
     public: PublicKey,
     self_ip: Ipv4Addr,
+    mesh: Ipv4Net,
+    dns_ip: Ipv4Addr,
     listen_port: u16,
     udp: UdpSocket,
     udp_state: UdpSocketState,
     tun: AsyncDevice,
+    _tun_guard: crate::happy::TunGuard,
     peers: RwLock<PeerTable>,
     next_index: AtomicU32,
     pub control_connected: AtomicBool,
@@ -880,6 +886,14 @@ pub struct Engine {
 
 impl Engine {
     pub async fn new(cfg: EngineConfig) -> Result<Self> {
+        let mesh = Ipv4Net::new(cfg.ip, cfg.prefix_len).context("invalid mesh prefix length")?;
+        mesh::validate(mesh).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            mesh::is_device_ip(mesh, cfg.ip),
+            "{} is reserved on {mesh}",
+            cfg.ip
+        );
+        Self::validate_mesh_network(mesh)?;
         let mut builder = tun_rs::DeviceBuilder::new()
             .ipv4(cfg.ip, cfg.prefix_len, None)
             .mtu(TUN_MTU);
@@ -945,16 +959,25 @@ impl Engine {
         let vnet_hdr = tun.tcp_gso();
         #[cfg(not(target_os = "linux"))]
         let vnet_hdr = false;
+        let tun_guard = crate::happy::TunGuard::activate(
+            mesh,
+            cfg.ip,
+            tun.name().unwrap_or_default(),
+            tun.if_index().ok().filter(|index| *index != 0),
+        );
         Ok(Engine {
             stats: Stats::default(),
             vnet_hdr,
             private: cfg.private_key,
             public,
             self_ip: cfg.ip,
+            mesh,
+            dns_ip: mesh::dns_ip(mesh),
             listen_port,
             udp,
             udp_state,
             tun,
+            _tun_guard: tun_guard,
             peers: RwLock::default(),
             next_index: AtomicU32::new(1),
             control_connected: AtomicBool::new(false),
@@ -1064,6 +1087,22 @@ impl Engine {
         self.self_ip
     }
 
+    pub fn mesh_cidr(&self) -> Ipv4Net {
+        self.mesh
+    }
+
+    /// Refuse to replace a directly connected network with a tunnel route.
+    pub fn validate_mesh_network(mesh: Ipv4Net) -> Result<()> {
+        if mesh != mesh::DEFAULT_CIDR
+            && let Some(local) = crate::host::local_networks()
+                .into_iter()
+                .find(|net| net.overlaps(&mesh))
+        {
+            anyhow::bail!("VPN address range {mesh} overlaps this device's network {local}");
+        }
+        Ok(())
+    }
+
     pub fn set_exit_node(&self, key: Option<Key>) {
         let mut peers = self.peers.write().unwrap();
         *self.exit_pref.lock().unwrap() = key;
@@ -1131,7 +1170,7 @@ impl Engine {
         let granted = self.granted_routes.read().unwrap();
         granted
             .iter()
-            .filter(|r| r.check_route().is_ok() && offered.contains(r))
+            .filter(|r| r.check_route_for(self.mesh).is_ok() && offered.contains(r))
             .copied()
             .collect()
     }
@@ -1161,6 +1200,7 @@ impl Engine {
     fn here<'a>(&self, routes: &'a [Ipv4Net]) -> crate::filter::Here<'a> {
         crate::filter::Here {
             ip: self.self_ip,
+            mesh: self.mesh,
             exit: *self.advertise_exit.borrow(),
             routes,
         }
@@ -1201,9 +1241,14 @@ impl Engine {
             self.stun_now.notify_one();
         }
 
+        let valid_peers = || {
+            nm.peers.iter().filter(|n| {
+                n.node_key != own_key && n.ip != self.self_ip && mesh::is_device_ip(self.mesh, n.ip)
+            })
+        };
         let names = crate::magicdns::Names::new(
             std::iter::once((nm.self_node.dns_name.as_str(), self.self_ip))
-                .chain(nm.peers.iter().map(|n| (n.dns_name.as_str(), n.ip))),
+                .chain(valid_peers().map(|n| (n.dns_name.as_str(), n.ip))),
         );
         *self.names.write().unwrap() = names;
         *self.self_dns_name.lock().unwrap() = nm.self_node.dns_name.clone();
@@ -1245,13 +1290,10 @@ impl Engine {
         // Networks this device is on itself stay off the tunnel, or it would
         // lose its own LAN
         let local = crate::host::local_networks();
-        let accepted: Vec<(Ipv4Net, Key)> = nm
-            .peers
-            .iter()
-            .filter(|n| n.node_key != own_key)
+        let accepted: Vec<(Ipv4Net, Key)> = valid_peers()
             .flat_map(|n| n.routes.iter().map(move |r| (*r, n.node_key)))
             .filter(|(r, _)| {
-                r.check_route().is_ok()
+                r.check_route_for(self.mesh).is_ok()
                     && !local.iter().any(|l| l.overlaps(r))
                     && !own_routes.iter().any(|o| o.overlaps(r))
             })
@@ -1261,10 +1303,7 @@ impl Engine {
         let mut table = {
             let old = self.peers.read().unwrap();
             let mut table = PeerTable::default();
-            for node in &nm.peers {
-                if node.node_key == own_key || node.ip == self.self_ip || !in_mesh(node.ip) {
-                    continue;
-                }
+            for node in valid_peers() {
                 // An endpoint inside a routed network would send the tunnel through itself
                 let routed = |e: &SocketAddr| match e.ip() {
                     IpAddr::V4(v4) => accepted.iter().any(|(r, _)| r.contains(v4)),
@@ -1274,7 +1313,11 @@ impl Engine {
                     .endpoints
                     .iter()
                     .copied()
-                    .filter(|e| e.is_ipv4() || (self.dual_stack && usable_ip(e.ip())))
+                    .map(canonical)
+                    .filter(|e| match e.ip() {
+                        IpAddr::V4(ip) => !self.mesh.contains(ip),
+                        ip => self.dual_stack && usable_ip(ip, self.mesh),
+                    })
                     .filter(|e| !routed(e))
                     .collect();
                 let routes: Arc<[Ipv4Net]> = accepted
@@ -1966,12 +2009,14 @@ impl Engine {
                 match peers.by_ip.get(&dst) {
                     Some(p) => Some(p.clone()),
                     // Unknown mesh addresses never go to the exit node
-                    None if !in_mesh(dst) => peers.routed(dst).or(peers.exit.as_ref()).cloned(),
+                    None if !self.mesh.contains(dst) => {
+                        peers.routed(dst).or(peers.exit.as_ref()).cloned()
+                    }
                     None => None,
                 }
             };
             let Some(peer) = peer else {
-                if dst == retail_proto::MAGIC_DNS_IP {
+                if dst == self.dns_ip {
                     for j in range {
                         let _ = self.dns_queries.try_send(bufs[j][..sizes[j]].to_vec());
                     }
@@ -2401,7 +2446,11 @@ impl Engine {
             }
 
             let (peer_routes, foreign) = (peer.routes(), self.foreign_to(&peer));
-            let allowed = peer.allowed_src(&peer_routes, foreign.as_deref().unwrap_or_default());
+            let allowed = peer.allowed_src(
+                self.mesh,
+                &peer_routes,
+                foreign.as_deref().unwrap_or_default(),
+            );
             crate::crypto::decrypt_batch(
                 &session,
                 &run,
@@ -2615,7 +2664,11 @@ impl Engine {
                 drop(tunn);
                 let foreign = self.foreign_to(&peer);
                 if !peer
-                    .allowed_src(&peer.routes(), foreign.as_deref().unwrap_or_default())
+                    .allowed_src(
+                        self.mesh,
+                        &peer.routes(),
+                        foreign.as_deref().unwrap_or_default(),
+                    )
                     .permits(inner_src)
                 {
                     tracing::debug!(%inner_src, "dropping packet with spoofed source");
@@ -2681,7 +2734,7 @@ impl Engine {
         let upload_ok = |b: &[u8]| {
             !police || b.len() < 20 || {
                 let dst = Ipv4Addr::new(b[16], b[17], b[18], b[19]);
-                in_mesh(dst)
+                self.mesh.contains(dst)
                     || here.routes.iter().any(|r| r.contains(dst))
                     || self.upload.allow(b.len())
             }
@@ -2736,7 +2789,9 @@ impl Engine {
             return Ok(());
         };
         while let Some(q) = queries.recv().await {
-            let Some(reply) = crate::magicdns::answer(&q, &self.names.read().unwrap()) else {
+            let Some(reply) =
+                crate::magicdns::answer(&q, &self.names.read().unwrap(), self.mesh, self.dns_ip)
+            else {
                 continue;
             };
             if self.vnet_hdr {
@@ -3015,7 +3070,9 @@ impl Engine {
                     Ok(addrs) => {
                         // The public IPv4 and IPv6 endpoints are separate candidates
                         let addrs: Vec<SocketAddr> = addrs.map(canonical).collect();
-                        let v4 = addrs.iter().find(|a| a.is_ipv4());
+                        let v4 = addrs
+                            .iter()
+                            .find(|a| matches!(a.ip(), IpAddr::V4(ip) if !self.mesh.contains(ip)));
                         let v6 = addrs
                             .iter()
                             .find(|a| a.is_ipv6())
@@ -3046,7 +3103,7 @@ impl Engine {
         }
         let addr = canonical(addr);
         // A STUN server on this very device (hosting) answers with loopback
-        if !usable_ip(addr.ip()) {
+        if !usable_ip(addr.ip(), self.mesh) {
             return;
         }
         let family = usize::from(addr.is_ipv6());
@@ -3071,7 +3128,7 @@ impl Engine {
     }
 
     fn publish_endpoints(&self) {
-        let mut eps = local_endpoints(self.listen_port, self.dual_stack);
+        let mut eps = local_endpoints(self.listen_port, self.dual_stack, self.mesh);
         let extra = self.extra_endpoints.lock().unwrap().clone();
         for public in self
             .stun_public
@@ -3082,7 +3139,7 @@ impl Engine {
             .chain(extra.iter())
             .rev()
         {
-            if !eps.contains(public) {
+            if usable_ip(public.ip(), self.mesh) && !eps.contains(public) {
                 eps.insert(0, *public);
             }
         }
@@ -3137,7 +3194,7 @@ impl Engine {
                     online: info.online,
                     endpoint: info.direct_ok(),
                     path,
-                    path_reason: Some(info.path_reason(here_public)),
+                    path_reason: Some(info.path_reason(here_public, self.mesh)),
                     candidates: info.candidates.clone(),
                     last_handshake_secs: handshake.map(|d| d.as_secs()),
                     exit_node: info.exit_node,
@@ -3378,10 +3435,14 @@ fn set_socket_buffers(udp: &UdpSocket) {
 
 /// An address worth offering to peers: not loopback, link-local, multicast
 /// or unspecified, and not inside the mesh itself.
-fn usable_ip(ip: IpAddr) -> bool {
+fn usable_ip(ip: IpAddr, mesh: Ipv4Net) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !in_mesh(ip)
+            !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !mesh.contains(ip)
         }
         // fe80::/10 needs a scope id and only works on one link
         IpAddr::V6(ip) => {
@@ -3394,14 +3455,12 @@ fn usable_ip(ip: IpAddr) -> bool {
 }
 
 /// Reachable from other networks: not private, shared (CGNAT), link-local or ULA
-fn public_ip(ip: IpAddr) -> bool {
+fn public_ip(ip: IpAddr, mesh: Ipv4Net) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => {
-            usable_ip(IpAddr::V4(ip))
-                && !ip.is_private()
-                && !(ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+            usable_ip(IpAddr::V4(ip), mesh) && !ip.is_private() && !mesh::DEFAULT_CIDR.contains(ip)
         }
-        IpAddr::V6(ip) => usable_ip(IpAddr::V6(ip)) && (ip.segments()[0] & 0xfe00) != 0xfc00,
+        IpAddr::V6(ip) => usable_ip(IpAddr::V6(ip), mesh) && (ip.segments()[0] & 0xfe00) != 0xfc00,
     }
 }
 
@@ -3473,19 +3532,21 @@ fn exclusive(_: &socket2::Socket) -> std::io::Result<()> {
     Ok(())
 }
 
-fn local_endpoints(port: u16, ipv6: bool) -> Vec<SocketAddr> {
+fn local_endpoints(port: u16, ipv6: bool, mesh: Ipv4Net) -> Vec<SocketAddr> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
+    let tun = crate::happy::active_tun();
     let mut eps: Vec<SocketAddr> = ifaces
         .into_iter()
+        .filter(|i| !tun.as_ref().is_some_and(|tun| tun.is_interface(i)))
         .map(|i| i.ip())
         .filter(|ip| {
             #[cfg(target_os = "macos")]
             if *ip == IpAddr::V6(crate::exit::MACOS_EXIT_IPV6_ADDR) {
                 return false;
             }
-            usable_ip(*ip) && (ip.is_ipv4() || ipv6)
+            usable_ip(*ip, mesh) && (ip.is_ipv4() || ipv6)
         })
         .map(|ip| SocketAddr::new(ip, port))
         .collect();
@@ -3620,15 +3681,19 @@ mod tests {
     fn address_helpers() {
         let mapped: SocketAddr = "[::ffff:198.51.100.2]:41641".parse().unwrap();
         assert_eq!(canonical(mapped), "198.51.100.2:41641".parse().unwrap());
-        assert!(usable_ip("2001:db8::10".parse().unwrap()));
-        assert!(usable_ip("fd00::1".parse().unwrap()));
-        assert!(!usable_ip("fe80::1".parse().unwrap()));
-        assert!(!usable_ip("::1".parse().unwrap()));
+        let mesh = "10.23.42.0/24".parse().unwrap();
+        assert!(usable_ip("2001:db8::10".parse().unwrap(), mesh));
+        assert!(usable_ip("fd00::1".parse().unwrap(), mesh));
+        assert!(!usable_ip("fe80::1".parse().unwrap(), mesh));
+        assert!(!usable_ip("::1".parse().unwrap(), mesh));
         assert!(
-            !usable_ip("100.64.0.3".parse().unwrap()),
+            !usable_ip("10.23.42.3".parse().unwrap(), mesh),
             "mesh addresses are not candidates"
         );
-        assert!(usable_ip("192.168.1.10".parse().unwrap()));
+        assert!(usable_ip("192.168.1.10".parse().unwrap(), mesh));
+        let shared = "100.64.0.3".parse().unwrap();
+        assert!(usable_ip(shared, mesh));
+        assert!(!public_ip(shared, mesh));
     }
 
     #[test]

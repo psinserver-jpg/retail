@@ -83,6 +83,10 @@ dialog h3{margin:0 0 4px;font-size:17px}
 <main>
 <header><h1 data-t>retail server</h1><span id="state" class="pill">…</span></header>
 <section id="server"></section>
+<section id="meshCidrBox" hidden>
+<div class="head"><h2 data-t>VPN address range</h2></div>
+<div class="card"><div class="item"><div class="main"><code id="meshCidrCurrent"></code></div><button onclick="openMeshCidr()" data-t>Change range…</button></div></div>
+</section>
 <div id="networked" hidden>
 <div class="head"><h2 data-t>Invites</h2><button class="primary" onclick="openCreate()" data-t>Create invite</button></div>
 <div class="card"><div id="invites"></div></div>
@@ -102,6 +106,30 @@ dialog h3{margin:0 0 4px;font-size:17px}
 <dialog id="shareDlg"><h3 id="shareTitle"></h3><p class="muted small" style="margin:0 0 14px" data-t>Scan it with a phone, or copy the code and paste it into retail settings on the other device.</p><div class="share" id="shareBody"></div><div class="actions"><button onclick="$('#shareDlg').close()" data-t>Close</button></div></dialog>
 <dialog id="uploadDlg"><div id="uploadBody"></div></dialog>
 <dialog id="backupDlg"><div id="backupBody"></div></dialog>
+<dialog id="meshCidrDlg" aria-labelledby="meshCidrTitle" aria-describedby="meshCidrWarning" oncancel="if($('#meshCidrFields').disabled)event.preventDefault()">
+<form onsubmit="saveMeshCidr(event)">
+<h3 id="meshCidrTitle" data-t>Change VPN address range</h3>
+<p id="meshCidrWarning" class="muted small" data-t>Changing the range can change the VPN addresses of devices already on this network. Update devices running older versions of retail before changing it.</p>
+<p id="meshCidrRemote" class="muted small" hidden data-t>If this page disconnects, reopen server settings on the server device.</p>
+<fieldset id="meshCidrFields" style="border:0;margin:0;padding:0;min-width:0">
+<div class="field">
+<label for="meshCidrPreset" data-t>Address range</label>
+<select id="meshCidrPreset" onchange="updateMeshCidrForm()">
+<option value="100.64.0.0/10" data-t>Default (100.64.0.0/10)</option>
+<option value="10.87.0.0/24" data-t>Private (10.87.0.0/24)</option>
+<option value="custom" data-t>Custom range</option>
+</select>
+</div>
+<div id="meshCidrCustomField" hidden><div class="field">
+<label for="meshCidrCustom" data-t>Private IPv4 range (CIDR)</label>
+<input id="meshCidrCustom" type="text" placeholder="10.88.0.0/24" autocomplete="off" spellcheck="false" aria-describedby="meshCidrHint" oninput="updateMeshCidrForm()" required disabled>
+<p id="meshCidrHint" class="muted small" style="margin:0" data-t>Use a private IPv4 network with a prefix length from /8 to /29.</p>
+</div></div>
+<div id="meshCidrError" class="notice" style="overflow-wrap:anywhere" role="alert" hidden></div>
+<div class="actions"><button type="button" onclick="$('#meshCidrDlg').close()" data-t>Cancel</button><button id="meshCidrSave" type="submit" class="primary" data-t>Save range</button></div>
+</fieldset>
+</form>
+</dialog>
 <div id="toast" class="toast" role="status"></div>
 
 <script>
@@ -264,6 +292,18 @@ const TR={
 "{n} days":["{n}일","{n} 日","{n} 天","{n} días"],
 "A device whose key expired is cut off until you renew it here or it joins again with an invite. This device and the helper node never expire.":["키가 만료된 기기는 여기서 갱신하거나 초대로 다시 참여할 때까지 연결이 끊깁니다. 이 기기와 보조 노드는 만료되지 않습니다.","キーが期限切れになったデバイスは、ここで更新するか招待で再参加するまで切断されます。このデバイスと補助ノードは期限切れになりません。","密钥过期的设备将被断开，直到你在此续期或它通过邀请重新加入。本设备和辅助节点不会过期。","Un dispositivo con la clave caducada queda desconectado hasta que la renueves aquí o vuelva a unirse con una invitación. Este dispositivo y el nodo auxiliar no caducan."],
 "Settings saved":["설정을 저장했습니다","設定を保存しました","设置已保存","Ajustes guardados"],
+"VPN address range":["VPN 주소 범위","VPN アドレス範囲","VPN 地址范围","Rango de direcciones VPN"],
+"Change range…":["범위 변경…","範囲を変更…","更改范围…","Cambiar rango…"],
+"Change VPN address range":["VPN 주소 범위 변경","VPN アドレス範囲を変更","更改 VPN 地址范围","Cambiar el rango de direcciones VPN"],
+"Changing the range can change the VPN addresses of devices already on this network. Update devices running older versions of retail before changing it.":["범위를 변경하면 이미 연결된 기기의 VPN 주소가 바뀔 수 있습니다. 변경하기 전에 이전 버전의 retail을 사용하는 기기를 업데이트하세요.","範囲を変更すると、参加済みのデバイスの VPN アドレスが変わることがあります。変更前に古いバージョンの retail を使用しているデバイスを更新してください。","更改范围可能会改变已加入设备的 VPN 地址。更改前请更新使用旧版本 retail 的设备。","Al cambiar el rango pueden cambiar las direcciones VPN de los dispositivos que ya forman parte de la red. Actualiza los que usen versiones antiguas de retail antes de cambiarlo."],
+"If this page disconnects, reopen server settings on the server device.":["이 페이지의 연결이 끊기면 서버 기기에서 서버 설정을 다시 여세요.","このページへの接続が切れた場合は、サーバーデバイスでサーバー設定を開き直してください。","如果此页面断开连接，请在服务器设备上重新打开服务器设置。","Si se pierde la conexión con esta página, vuelve a abrir los ajustes del servidor en el dispositivo que lo aloja."],
+"Address range":["주소 범위","アドレス範囲","地址范围","Rango de direcciones"],
+"Default (100.64.0.0/10)":["기본값 (100.64.0.0/10)","既定 (100.64.0.0/10)","默认（100.64.0.0/10）","Predeterminado (100.64.0.0/10)"],
+"Private (10.87.0.0/24)":["사설 범위 (10.87.0.0/24)","プライベート (10.87.0.0/24)","专用（10.87.0.0/24）","Privado (10.87.0.0/24)"],
+"Custom range":["직접 입력","カスタム範囲","自定义范围","Rango personalizado"],
+"Private IPv4 range (CIDR)":["사설 IPv4 범위 (CIDR)","プライベート IPv4 範囲 (CIDR)","专用 IPv4 范围（CIDR）","Rango IPv4 privado (CIDR)"],
+"Use a private IPv4 network with a prefix length from /8 to /29.":["접두사 길이가 /8에서 /29 사이인 사설 IPv4 네트워크를 입력하세요.","プレフィックス長が /8 から /29 のプライベート IPv4 ネットワークを入力してください。","请使用前缀长度为 /8 到 /29 的专用 IPv4 网络。","Usa una red IPv4 privada con una longitud de prefijo de /8 a /29."],
+"Save range":["범위 저장","範囲を保存","保存范围","Guardar rango"],
 "{host} joined with the invite '{name}', which still works. Expire that invite too, so nobody can join with it again?":["{host}은(는) '{name}' 초대로 참여했고, 그 초대는 아직 쓸 수 있습니다. 아무도 다시 쓰지 못하게 그 초대도 만료할까요?","{host} は招待「{name}」で参加しており、その招待はまだ使えます。誰も再利用できないよう、その招待も期限切れにしますか？","{host} 是通过邀请“{name}”加入的，该邀请仍然有效。要让它也过期，以免有人再用它加入吗？","{host} se unió con la invitación «{name}», que sigue funcionando. ¿Caducarla también para que nadie vuelva a unirse con ella?"],
 "Backup":["백업","バックアップ","备份","Copia de seguridad"],
 "A backup holds this server's devices, invites, rules and keys. Restore it on another device to move the server there; the devices keep their addresses and names.":["백업에는 이 서버의 기기, 초대, 규칙, 키가 들어 있습니다. 다른 기기에서 복원하면 서버를 그리로 옮길 수 있고, 기기들은 주소와 이름을 그대로 유지합니다.","バックアップにはこのサーバーのデバイス、招待、ルール、キーが含まれます。別のデバイスで復元するとサーバーを移せ、各デバイスはアドレスと名前をそのまま保ちます。","备份包含此服务器的设备、邀请、规则和密钥。在另一台设备上恢复即可把服务器迁移过去，各设备保留原有地址和名称。","Una copia contiene los dispositivos, invitaciones, reglas y claves de este servidor. Restáurala en otro dispositivo para mover el servidor allí; los dispositivos conservan sus direcciones y nombres."],
@@ -325,6 +365,8 @@ const withButton=(en,label)=>esc(t(en,{button:"\u0000"})).replace("\u0000",`<b>$
 
 function render(){
   const s=view.server;
+  $("#meshCidrCurrent").textContent=currentMeshCidr();
+  $("#meshCidrBox").hidden=false;
   $("#state").textContent=t(s.running?"Running":"Off");$("#state").className="pill"+(s.running?" on":"");
   if(!s.running){
     $("#server").innerHTML=`<div class="card pad"><p style="margin-top:0">${esc(t("The network server on this device is off. Turn it on to make this device the server and invite other devices."))}</p>${s.last_error?`<div class="notice">${esc(s.last_error)}</div>`:""}<button class="primary" onclick="act('/api/server/start',{},t('Server turned on'))">${esc(t("Turn on server"))}</button>${view.local?` <button onclick="openRestore()">${esc(t("Restore from a backup…"))}</button>`:""}</div>`;
@@ -428,6 +470,45 @@ function renderKeys(s){
   <p class="muted small" style="margin:0">${esc(t("A device whose key expired is cut off until you renew it here or it joins again with an invite. This device and the helper node never expire."))}</p>`;
 }
 function saveExpiry(){const v=id=>{const x=$(id).value;return x?Number(x):null};act("/api/expiry",{key_expiry_days:v("#kExp"),remove_inactive_days:v("#kIdle")},t("Settings saved"))}
+
+function currentMeshCidr(){return view.server.mesh_cidr??"100.64.0.0/10"}
+function chosenMeshCidr(){
+  const preset=$("#meshCidrPreset").value;
+  return preset==="custom"?$("#meshCidrCustom").value.trim():preset;
+}
+function updateMeshCidrForm(){
+  const custom=$("#meshCidrPreset").value==="custom",cidr=chosenMeshCidr();
+  $("#meshCidrCustomField").hidden=!custom;
+  $("#meshCidrCustom").disabled=!custom;
+  $("#meshCidrSave").disabled=!cidr||cidr===currentMeshCidr();
+  $("#meshCidrError").hidden=true;
+}
+function openMeshCidr(){
+  const cidr=currentMeshCidr(),preset=$("#meshCidrPreset");
+  preset.value=cidr;
+  $("#meshCidrCustom").value=preset.value?"":cidr;
+  if(!preset.value)preset.value="custom";
+  $("#meshCidrRemote").hidden=view.local;
+  updateMeshCidrForm();
+  $("#meshCidrDlg").showModal();
+}
+async function saveMeshCidr(event){
+  event.preventDefault();
+  const cidr=chosenMeshCidr(),fields=$("#meshCidrFields"),error=$("#meshCidrError");
+  if(!cidr||cidr===currentMeshCidr()||fields.disabled)return;
+  fields.disabled=true;
+  error.hidden=true;
+  try{
+    await api("/api/mesh-cidr",{mesh_cidr:cidr});
+  }catch(e){
+    error.textContent=e.message;
+    error.hidden=false;
+    return;
+  }finally{fields.disabled=false}
+  $("#meshCidrDlg").close();
+  toast(t("Settings saved"));
+  await load(true);
+}
 
 // Backups: made and restored on the server's own device only
 function openBackup(){

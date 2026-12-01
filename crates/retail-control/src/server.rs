@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::body::Bytes;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -16,6 +16,7 @@ use retail_proto::Key;
 use retail_proto::api::{
     ApiError, ClientMessage, NetMap, Node, RegisterRequest, RegisterResponse, ServerMessage,
 };
+use retail_proto::mesh::{CAPABILITY_HEADER, DEFAULT_CIDR};
 use retail_proto::relay;
 use tokio::sync::{mpsc, watch};
 
@@ -24,6 +25,7 @@ use retail_proto::route::Ipv4Net;
 
 /// Keeps netmaps small
 const MAX_ENDPOINTS: usize = 16;
+const CLIENT_UPGRADE: &str = "update retail to join this VPN address range";
 /// Endpoint updates from one connection cost every node a netmap. A device
 /// sends a few in quick succession while it finds its addresses, and those go
 /// through at once; beyond `ENDPOINTS_BURST` within `ENDPOINTS_WINDOW` they
@@ -466,7 +468,7 @@ impl AppState {
     /// `None` if the node no longer exists
     async fn netmap_for(&self, node_id: i64) -> Result<Option<NetMap>> {
         let now = crate::db::now_unix();
-        let nodes = self.db.all_nodes().await?;
+        let (mesh_cidr, nodes) = self.db.all_nodes_with_mesh();
         let owners = self.route_owners(&nodes, now);
         let online = self.online.lock().unwrap().clone();
         let exits = self.exit_nodes.lock().unwrap().clone();
@@ -523,6 +525,7 @@ impl AppState {
             .collect();
         Ok(Some(NetMap {
             self_node: to_node(me, retail_proto::acl::Accept::All),
+            mesh_cidr,
             peers,
             stun_servers: self.stun_servers.lock().unwrap().clone(),
             helper: self.db.helper_device() == Some(node_id) && !expired,
@@ -608,6 +611,9 @@ async fn register(
         Err(RegisterError::AddressSpaceExhausted) => {
             api_error(StatusCode::INSUFFICIENT_STORAGE, "no free addresses left")
         }
+        Err(RegisterError::ClientUpgradeRequired) => {
+            api_error(StatusCode::UPGRADE_REQUIRED, CLIENT_UPGRADE)
+        }
         Err(RegisterError::Internal(e)) => {
             tracing::error!("register failed: {e:#}");
             api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -644,6 +650,10 @@ async fn poll(
             return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         }
     };
+    let configurable_mesh = headers.get(CAPABILITY_HEADER).is_some_and(|h| h == "1");
+    if !configurable_mesh && state.db.mesh_cidr() != DEFAULT_CIDR {
+        return api_error(StatusCode::UPGRADE_REQUIRED, CLIENT_UPGRADE);
+    }
     let ws = ws
         .max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE)
@@ -654,7 +664,7 @@ async fn poll(
     ws.on_upgrade(move |socket| async move {
         state.online_changed(node_id, 1).await;
         tracing::info!(node_id, "node connected");
-        if let Err(e) = serve_node(&state, node_id, socket).await {
+        if let Err(e) = serve_node(&state, node_id, socket, configurable_mesh).await {
             tracing::debug!(node_id, "poll connection ended: {e:#}");
         }
         state.online_changed(node_id, -1).await;
@@ -662,7 +672,12 @@ async fn poll(
     })
 }
 
-async fn serve_node(state: &AppState, node_id: i64, socket: WebSocket) -> Result<()> {
+async fn serve_node(
+    state: &AppState,
+    node_id: i64,
+    socket: WebSocket,
+    configurable_mesh: bool,
+) -> Result<()> {
     let key = state
         .db
         .all_nodes()
@@ -679,7 +694,7 @@ async fn serve_node(state: &AppState, node_id: i64, socket: WebSocket) -> Result
         .unwrap()
         .by_key
         .insert(key, (conn, inbox));
-    let result = serve_connection(state, node_id, key, socket, outbox).await;
+    let result = serve_connection(state, node_id, key, socket, outbox, configurable_mesh).await;
     let mut relays = state.relays.lock().unwrap();
     if relays.by_key.get(&key).is_some_and(|(c, _)| *c == conn) {
         relays.by_key.remove(&key);
@@ -707,6 +722,7 @@ async fn serve_connection(
     key: Key,
     mut socket: WebSocket,
     mut outbox: Outbox,
+    configurable_mesh: bool,
 ) -> Result<()> {
     let mut changes = state.changes.subscribe();
     let mut shutdown = state.shutdown.subscribe();
@@ -736,6 +752,13 @@ async fn serve_connection(
                     let _ = socket.send(Message::Close(None)).await;
                     return Ok(());
                 };
+                if !configurable_mesh && nm.mesh_cidr != DEFAULT_CIDR {
+                    let _ = socket.send(Message::Close(Some(CloseFrame {
+                        code: close_code::POLICY,
+                        reason: CLIENT_UPGRADE.into(),
+                    }))).await;
+                    return Ok(());
+                }
                 blocked = nm.expired;
                 // Expiry ends the helper role here, without relying on the device to withdraw
                 if blocked && state.helper_codes.lock().unwrap().remove(&node_id).is_some() {
@@ -785,7 +808,8 @@ async fn serve_connection(
                 if !lan.is_empty() && state.db.set_lan(node_id, &lan)? {
                     changed = true;
                 }
-                routes.retain(|r| r.check_route().is_ok());
+                let cidr = state.db.mesh_cidr();
+                routes.retain(|r| r.check_route_for(cidr).is_ok());
                 routes.sort();
                 routes.dedup();
                 routes.truncate(retail_proto::route::MAX_ROUTES);

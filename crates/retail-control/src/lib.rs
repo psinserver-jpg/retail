@@ -34,6 +34,18 @@ pub fn check_data(bytes: &[u8]) -> Result<()> {
 /// The database file in a server's data directory
 pub const DATA_FILE: &str = "retail.json";
 
+/// Read or change the saved address range while the server is stopped.
+pub async fn saved_mesh_cidr(
+    data_dir: &std::path::Path,
+    update: Option<retail_proto::route::Ipv4Net>,
+) -> Result<retail_proto::route::Ipv4Net> {
+    let db = db::Db::open(&data_dir.join(DATA_FILE)).await?;
+    if let Some(cidr) = update {
+        db.set_mesh_cidr(cidr)?;
+    }
+    Ok(db.mesh_cidr())
+}
+
 pub enum Tls {
     /// Plain HTTP, for tests only
     Off,
@@ -328,6 +340,17 @@ impl Server {
         let found = self.state.db.set_routes(id, routes)?;
         self.state.notify();
         Ok(found)
+    }
+
+    pub fn mesh_cidr(&self) -> retail_proto::route::Ipv4Net {
+        self.state.db.mesh_cidr()
+    }
+
+    pub fn set_mesh_cidr(&self, cidr: retail_proto::route::Ipv4Net) -> Result<()> {
+        if self.state.db.set_mesh_cidr(cidr)? {
+            self.state.notify();
+        }
+        Ok(())
     }
 
     /// The addresses invites carry now, sent to every device so they keep

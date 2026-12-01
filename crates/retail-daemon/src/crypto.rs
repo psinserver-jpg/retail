@@ -9,6 +9,7 @@
 use std::net::Ipv4Addr;
 
 use boringtun::noise::Session;
+use retail_proto::route::Ipv4Net;
 
 /// 16-byte transport-data header plus 16-byte tag
 pub const OVERHEAD: usize = 32;
@@ -45,18 +46,20 @@ pub enum Decrypted {
 #[derive(Clone, Copy)]
 pub struct AllowedSrc<'a> {
     pub ip: Ipv4Addr,
+    pub mesh: Ipv4Net,
     pub internet: bool,
-    pub routes: &'a [retail_proto::route::Ipv4Net],
-    pub foreign: &'a [retail_proto::route::Ipv4Net],
+    pub routes: &'a [Ipv4Net],
+    pub foreign: &'a [Ipv4Net],
 }
 
 impl AllowedSrc<'_> {
     pub fn permits(self, src: Ipv4Addr) -> bool {
         src == self.ip
-            || (self.internet
-                && crate::filter::is_internet(src)
-                && !self.foreign.iter().any(|r| r.contains(src)))
-            || self.routes.iter().any(|r| r.contains(src))
+            || (!self.mesh.contains(src)
+                && ((self.internet
+                    && crate::filter::is_internet(src)
+                    && !self.foreign.iter().any(|r| r.contains(src)))
+                    || self.routes.iter().any(|r| r.contains(src))))
     }
 }
 
@@ -116,6 +119,7 @@ mod tests {
     use super::*;
     use boringtun::noise::{Tunn, TunnResult};
     use boringtun::x25519::{PublicKey, StaticSecret};
+    use retail_proto::mesh::DEFAULT_CIDR;
 
     fn key(b: u8) -> StaticSecret {
         StaticSecret::from([b; 32])
@@ -259,6 +263,7 @@ mod tests {
     fn only(ip: Ipv4Addr) -> AllowedSrc<'static> {
         AllowedSrc {
             ip,
+            mesh: DEFAULT_CIDR,
             internet: false,
             routes: &[],
             foreign: &[],
@@ -271,6 +276,7 @@ mod tests {
         let foreign = ["203.0.113.0/24".parse().unwrap()];
         let exit = AllowedSrc {
             ip: me,
+            mesh: DEFAULT_CIDR,
             internet: true,
             routes: &[],
             foreign: &foreign,
@@ -279,6 +285,7 @@ mod tests {
         let routes = ["192.168.7.0/24".parse().unwrap()];
         let router = AllowedSrc {
             ip: me,
+            mesh: DEFAULT_CIDR,
             internet: false,
             routes: &routes,
             foreign: &[],

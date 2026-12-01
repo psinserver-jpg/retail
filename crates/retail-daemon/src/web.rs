@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use retail_proto::api::{InviteRequest, InviteResponse, ServerStartRequest, ServerStatus};
+use retail_proto::route::Ipv4Net;
 use retail_web::{BoxFut, ClientSource, WebAdmin};
 
 use crate::backend::Backend;
@@ -36,6 +37,9 @@ impl retail_web::Backend for Glue {
     }
     fn stop(&self) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async { self.backend.server_stop().await.map_err(text) })
+    }
+    fn set_mesh_cidr(&self, cidr: String) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move { self.backend.set_mesh_cidr(&cidr).await.map_err(text) })
     }
     fn invite(&self, req: InviteRequest) -> BoxFut<'_, Result<InviteResponse, String>> {
         Box::pin(async move { self.backend.server_invite(req).await.map_err(text) })
@@ -73,6 +77,9 @@ impl retail_web::Backend for Glue {
     fn own_ip(&self) -> BoxFut<'_, Option<Ipv4Addr>> {
         Box::pin(self.backend.own_mesh_ip())
     }
+    fn own_mesh_cidr(&self) -> BoxFut<'_, Option<Ipv4Net>> {
+        Box::pin(self.backend.own_mesh_cidr())
+    }
     fn clients(&self) -> Vec<ClientSource> {
         clients(&self.state_dir)
     }
@@ -93,11 +100,7 @@ impl retail_web::Backend for Glue {
     fn set_helper_device(&self, id: Option<i64>) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move { self.backend.host.set_helper_device(id).await.map_err(text) })
     }
-    fn set_routes(
-        &self,
-        id: i64,
-        routes: Vec<retail_proto::route::Ipv4Net>,
-    ) -> BoxFut<'_, Result<(), String>> {
+    fn set_routes(&self, id: i64, routes: Vec<Ipv4Net>) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move {
             self.backend
                 .host

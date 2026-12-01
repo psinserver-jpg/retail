@@ -94,6 +94,7 @@ pub fn router(
         .route("/server", get(server_status))
         .route("/server/start", post(server_start))
         .route("/server/stop", post(server_stop))
+        .route("/server/mesh-cidr", post(server_mesh_cidr))
         .route("/server/invite", post(server_invite))
         .route("/server/nodes/{id}/delete", post(server_delete_node))
         .route("/server/nodes/{id}/tags", post(server_tags))
@@ -379,6 +380,16 @@ async fn server_start(
 
 async fn server_stop(State(b): State<Arc<Backend>>) -> Response {
     match b.server_stop().await {
+        Ok(()) => Json(b.server_status().await).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+async fn server_mesh_cidr(
+    State(b): State<Arc<Backend>>,
+    Json(req): Json<retail_proto::api::MeshCidrRequest>,
+) -> Response {
+    match b.set_mesh_cidr(&req.mesh_cidr).await {
         Ok(()) => Json(b.server_status().await).into_response(),
         Err(e) => failed(e),
     }

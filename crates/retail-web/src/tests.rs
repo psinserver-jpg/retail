@@ -2,15 +2,20 @@ use super::*;
 use retail_proto::api::ServerNode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[derive(Default)]
 struct Fake {
     admins: Mutex<Vec<i64>>,
     started: Mutex<u32>,
+    mesh_cidr: Mutex<Option<Ipv4Net>>,
+    active_mesh_cidr: Mutex<Option<Ipv4Net>>,
 }
 
 impl Backend for Fake {
     fn status(&self) -> BoxFut<'_, ServerStatus> {
         Box::pin(async {
-            let node = |id, ip: [u8; 4]| ServerNode {
+            let mesh_cidr = *self.mesh_cidr.lock().unwrap();
+            let base = u32::from(mesh_cidr.unwrap_or(retail_proto::mesh::DEFAULT_CIDR).addr());
+            let node = |id, ip| ServerNode {
                 id,
                 hostname: format!("n{id}"),
                 os: "linux".into(),
@@ -27,8 +32,9 @@ impl Backend for Fake {
                 invite_id: None,
             };
             ServerStatus {
-                running: true,
-                nodes: vec![node(1, [100, 64, 0, 1]), node(2, [100, 64, 0, 2])],
+                running: *self.started.lock().unwrap() != 0,
+                mesh_cidr,
+                nodes: vec![node(1, base + 1), node(2, base + 2)],
                 ..Default::default()
             }
         })
@@ -41,6 +47,12 @@ impl Backend for Fake {
     }
     fn stop(&self) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+    fn set_mesh_cidr(&self, cidr: String) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            *self.mesh_cidr.lock().unwrap() = Some(cidr.parse()?);
+            Ok(())
+        })
     }
     fn invite(&self, _: InviteRequest) -> BoxFut<'_, Result<InviteResponse, String>> {
         Box::pin(async {
@@ -90,7 +102,24 @@ impl Backend for Fake {
         Ok(())
     }
     fn own_ip(&self) -> BoxFut<'_, Option<Ipv4Addr>> {
-        Box::pin(async { Some(Ipv4Addr::new(100, 64, 0, 1)) })
+        Box::pin(async {
+            let mesh_cidr = self
+                .mesh_cidr
+                .lock()
+                .unwrap()
+                .unwrap_or(retail_proto::mesh::DEFAULT_CIDR);
+            Some(Ipv4Addr::from(u32::from(mesh_cidr.addr()) + 1))
+        })
+    }
+    fn own_mesh_cidr(&self) -> BoxFut<'_, Option<Ipv4Net>> {
+        Box::pin(async {
+            Some(
+                self.active_mesh_cidr
+                    .lock()
+                    .unwrap()
+                    .unwrap_or(retail_proto::mesh::DEFAULT_CIDR),
+            )
+        })
     }
     fn clients(&self) -> Vec<ClientSource> {
         Vec::new()
@@ -136,17 +165,19 @@ fn get(port: u16, path: &str, extra: &str) -> String {
 }
 
 fn post(port: u16, path: &str, extra: &str) -> String {
+    post_json(port, path, extra, "{}")
+}
+
+fn post_json(port: u16, path: &str, extra: &str, body: &str) -> String {
     format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n{extra}Connection: close\r\n\r\n{{}}"
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+        body.len()
     )
 }
 
 #[tokio::test]
 async fn local_access_rules() {
-    let fake = Arc::new(Fake {
-        admins: Mutex::default(),
-        started: Mutex::default(),
-    });
+    let fake = Arc::new(Fake::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let web = WebAdmin::new(fake.clone(), port);
@@ -221,6 +252,25 @@ async fn local_access_rules() {
         "other origin"
     );
     let ok = format!("{c}X-Retail-Web: 1\r\nOrigin: http://127.0.0.1:{port}\r\n");
+    let body = r#"{"mesh_cidr":"10.87.0.0/24"}"#;
+    for (headers, expected) in [
+        ("X-Retail-Web: 1\r\n", 401),
+        (c.as_str(), 403),
+        (cross.as_str(), 403),
+        (ok.as_str(), 200),
+    ] {
+        assert_eq!(
+            request(port, post_json(port, "/api/mesh-cidr", headers, body))
+                .await
+                .0,
+            expected
+        );
+    }
+    let (_, reply) = request(port, get(port, "/api/status", &c)).await;
+    let status: serde_json::Value =
+        serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(status["server"]["running"], false);
+    assert_eq!(status["server"]["mesh_cidr"], "10.87.0.0/24");
     assert_eq!(
         request(port, post(port, "/api/server/start", &ok)).await.0,
         200
@@ -230,10 +280,7 @@ async fn local_access_rules() {
 
 #[tokio::test]
 async fn mesh_access_follows_the_allow_list() {
-    let fake = Arc::new(Fake {
-        admins: Mutex::default(),
-        started: Mutex::default(),
-    });
+    let fake = Arc::new(Fake::default());
     let web = WebAdmin::new(fake.clone(), 41180);
     let own = Ipv4Addr::new(100, 64, 0, 1);
     let ctx = Ctx {
@@ -263,6 +310,23 @@ async fn mesh_access_follows_the_allow_list() {
     );
     fake.set_admin(2, false).unwrap();
     assert!(!mesh_allowed(&ctx, peer, own).await, "allowance removed");
+
+    fake.set_mesh_cidr("10.87.0.0/24".into()).await.unwrap();
+    *fake.active_mesh_cidr.lock().unwrap() = Some("10.87.0.0/24".parse().unwrap());
+    fake.set_admin(2, true).unwrap();
+    let own = Ipv4Addr::new(10, 87, 0, 1);
+    let peer = IpAddr::V4(Ipv4Addr::new(10, 87, 0, 2));
+    let ctx = Ctx {
+        web: ctx.web,
+        listener: Listener::Mesh(own),
+    };
+    assert!(mesh_allowed(&ctx, peer, own).await, "custom mesh");
+    assert!(!mesh_allowed(&ctx, IpAddr::V4(own), own).await);
+    fake.set_mesh_cidr("10.87.0.0/25".into()).await.unwrap();
+    assert!(
+        !mesh_allowed(&ctx, peer, own).await,
+        "configured range changed while the tunnel still uses the old overlapping range"
+    );
 }
 
 #[test]

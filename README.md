@@ -104,7 +104,7 @@ retail server web                                                     # open the
 
 ## Notes
 
-- retail uses the `100.64.0.0/10` address range. Do not run it on a device together with another VPN that uses that range.
+- retail defaults to `100.64.0.0/10`. If another VPN uses that range, choose an unused private IPv4 range in the server's web settings. Update all devices before changing an existing network's range.
 - The programs are not code-signed yet, so Windows SmartScreen and macOS Gatekeeper may warn on first launch. There are no mobile apps yet.
 
 ## Contributing

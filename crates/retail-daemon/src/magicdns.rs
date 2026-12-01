@@ -1,4 +1,4 @@
-//! MagicDNS: devices answer `<name>.retail.internal` at 100.100.100.100. The
+//! MagicDNS: devices answer `<name>.retail.internal` at the mesh resolver. The
 //! engine hands queries to that address to `answer`, which builds the reply
 //! packet; nothing listens on a socket. The system sends only that domain
 //! here (split DNS, see `configure`), so other names never come this way.
@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
-use retail_proto::{MAGIC_DNS_DOMAIN, MAGIC_DNS_IP};
+use retail_proto::MAGIC_DNS_DOMAIN;
+use retail_proto::route::Ipv4Net;
 
 const TTL: u32 = 60;
 const TYPE_A: u16 = 1;
@@ -37,9 +38,9 @@ impl Names {
     }
 }
 
-/// The reply to a DNS query in an IPv4/UDP packet to `MAGIC_DNS_IP:53`, as
+/// The reply to a DNS query in an IPv4/UDP packet to the mesh resolver, as
 /// an IPv4/UDP packet back; `None` for anything else
-pub fn answer(packet: &[u8], names: &Names) -> Option<Vec<u8>> {
+pub fn answer(packet: &[u8], names: &Names, mesh: Ipv4Net, dns_ip: Ipv4Addr) -> Option<Vec<u8>> {
     if packet.len() < 28 || packet[0] >> 4 != 4 || packet[9] != 17 {
         return None;
     }
@@ -47,16 +48,16 @@ pub fn answer(packet: &[u8], names: &Names) -> Option<Vec<u8>> {
     let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
     let udp = packet.get(ihl..)?;
-    if dst != MAGIC_DNS_IP || udp.len() < 8 || u16::from_be_bytes([udp[2], udp[3]]) != 53 {
+    if dst != dns_ip || udp.len() < 8 || u16::from_be_bytes([udp[2], udp[3]]) != 53 {
         return None;
     }
     let sport = u16::from_be_bytes([udp[0], udp[1]]);
-    let reply = dns_reply(&udp[8..], names)?;
-    Some(ipv4_udp(MAGIC_DNS_IP, src, 53, sport, &reply))
+    let reply = dns_reply(&udp[8..], names, mesh)?;
+    Some(ipv4_udp(dns_ip, src, 53, sport, &reply))
 }
 
 /// The DNS reply to one query message
-fn dns_reply(q: &[u8], names: &Names) -> Option<Vec<u8>> {
+fn dns_reply(q: &[u8], names: &Names, mesh: Ipv4Net) -> Option<Vec<u8>> {
     if q.len() < 12 || q[2] & 0x80 != 0 || u16::from_be_bytes([q[4], q[5]]) != 1 {
         return None;
     }
@@ -82,7 +83,7 @@ fn dns_reply(q: &[u8], names: &Names) -> Option<Vec<u8>> {
 
     let mut rcode = 0;
     let mut record: Option<(u16, Vec<u8>)> = None;
-    if let Some(ip) = reverse_ip(&labels) {
+    if let Some(ip) = reverse_ip(&labels).filter(|ip| mesh.contains(*ip)) {
         match names.by_ip.get(&ip) {
             Some(n) if qtype == TYPE_PTR || qtype == TYPE_ANY => {
                 record = Some((TYPE_PTR, encode_name(n)))
@@ -124,7 +125,7 @@ fn dns_reply(q: &[u8], names: &Names) -> Option<Vec<u8>> {
     Some(r)
 }
 
-/// `4.3.2.1.in-addr.arpa` for a mesh address
+/// `4.3.2.1.in-addr.arpa` for an IPv4 address
 fn reverse_ip(labels: &[String]) -> Option<Ipv4Addr> {
     if labels.len() != 6 || labels[4] != "in-addr" || labels[5] != "arpa" {
         return None;
@@ -134,8 +135,7 @@ fn reverse_ip(labels: &[String]) -> Option<Ipv4Addr> {
         .rev()
         .map(|l| l.parse().ok())
         .collect::<Option<_>>()?;
-    let ip = Ipv4Addr::new(o[0], o[1], o[2], o[3]);
-    retail_proto::in_mesh(ip).then_some(ip)
+    Some(Ipv4Addr::new(o[0], o[1], o[2], o[3]))
 }
 
 fn encode_name(name: &str) -> Vec<u8> {
@@ -189,7 +189,7 @@ fn checksum(data: &[u8], initial: u32) -> u16 {
     !(sum as u16)
 }
 
-/// Sends the system's lookups for the MagicDNS domain to `MAGIC_DNS_IP`
+/// Sends the system's lookups for the MagicDNS domain to the mesh resolver
 /// while the tunnel is up; undone on drop. Other names keep the system's
 /// resolvers.
 pub struct SystemDns {
@@ -198,11 +198,11 @@ pub struct SystemDns {
 }
 
 impl SystemDns {
-    pub fn configure(tun: &str) -> Option<SystemDns> {
-        let ok = setup(tun);
+    pub fn configure(tun: &str, dns_ip: Ipv4Addr) -> Option<SystemDns> {
+        let ok = setup(tun, dns_ip);
         if !ok {
             tracing::info!(
-                "MagicDNS: the system does not send {MAGIC_DNS_DOMAIN} names here; ask {MAGIC_DNS_IP} directly"
+                "MagicDNS: the system does not send {MAGIC_DNS_DOMAIN} names here; ask {dns_ip} directly"
             );
         }
         ok.then(|| SystemDns {
@@ -230,9 +230,9 @@ fn run(program: &str, args: &[&str]) -> bool {
 
 /// Windows: a name resolution policy rule for the domain
 #[cfg(windows)]
-fn setup(_tun: &str) -> bool {
+fn setup(_tun: &str, dns_ip: Ipv4Addr) -> bool {
     nrpt::remove();
-    nrpt::add(&format!(".{MAGIC_DNS_DOMAIN}"), &MAGIC_DNS_IP.to_string())
+    nrpt::add(&format!(".{MAGIC_DNS_DOMAIN}"), &dns_ip.to_string())
 }
 
 #[cfg(windows)]
@@ -471,11 +471,11 @@ mod nrpt {
 
 /// macOS: a resolver file for the domain
 #[cfg(target_os = "macos")]
-fn setup(_tun: &str) -> bool {
+fn setup(_tun: &str, dns_ip: Ipv4Addr) -> bool {
     let _ = std::fs::create_dir_all("/etc/resolver");
     std::fs::write(
         format!("/etc/resolver/{MAGIC_DNS_DOMAIN}"),
-        format!("# retail MagicDNS\nnameserver {MAGIC_DNS_IP}\n"),
+        format!("# retail MagicDNS\nnameserver {dns_ip}\n"),
     )
     .is_ok()
 }
@@ -487,8 +487,8 @@ fn teardown(_tun: &str) {
 
 /// Linux: systemd-resolved, per link
 #[cfg(target_os = "linux")]
-fn setup(tun: &str) -> bool {
-    run("resolvectl", &["dns", tun, &MAGIC_DNS_IP.to_string()])
+fn setup(tun: &str, dns_ip: Ipv4Addr) -> bool {
+    run("resolvectl", &["dns", tun, &dns_ip.to_string()])
         && run(
             "resolvectl",
             &["domain", tun, &format!("~{MAGIC_DNS_DOMAIN}")],
@@ -503,6 +503,11 @@ fn teardown(tun: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use retail_proto::{MAGIC_DNS_IP, mesh::DEFAULT_CIDR};
+
+    fn answer(packet: &[u8], names: &Names) -> Option<Vec<u8>> {
+        super::answer(packet, names, DEFAULT_CIDR, MAGIC_DNS_IP)
+    }
 
     fn query(name: &str, qtype: u16) -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -553,6 +558,21 @@ mod tests {
         let (rcode, answers, dns) = reply(&r);
         assert_eq!((rcode, answers), (0, 1));
         assert!(dns.ends_with(&encode_name("nas.retail.internal")));
+    }
+
+    #[test]
+    fn resolves_a_reverse_lookup_on_a_custom_mesh() {
+        let names = Names::new([("nas.retail.internal", Ipv4Addr::new(10, 23, 42, 2))].into_iter());
+        let mesh = "10.23.42.0/24".parse().unwrap();
+        let dns_ip = Ipv4Addr::new(10, 23, 42, 254);
+        let mut q = query("2.42.23.10.in-addr.arpa", TYPE_PTR);
+        assert!(super::answer(&q, &names, mesh, dns_ip).is_none());
+        q[16..20].copy_from_slice(&dns_ip.octets());
+        let r = super::answer(&q, &names, mesh, dns_ip).unwrap();
+        assert_eq!(&r[12..16], &dns_ip.octets());
+        assert_eq!(r[31] & 0x0f, 0);
+        assert_eq!(&r[34..36], &[0, 1]);
+        assert!(r.ends_with(&encode_name("nas.retail.internal")));
     }
 
     #[test]

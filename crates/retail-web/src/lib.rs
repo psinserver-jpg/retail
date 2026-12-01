@@ -25,7 +25,8 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use retail_proto::api::{ApiError, InviteRequest, InviteResponse, ServerStatus};
+use retail_proto::api::{ApiError, InviteRequest, InviteResponse, MeshCidrRequest, ServerStatus};
+use retail_proto::route::Ipv4Net;
 use serde::{Deserialize, Serialize};
 
 pub use package::ClientSource;
@@ -37,17 +38,14 @@ pub trait Backend: Send + Sync + 'static {
     fn status(&self) -> BoxFut<'_, ServerStatus>;
     fn start(&self) -> BoxFut<'_, Result<(), String>>;
     fn stop(&self) -> BoxFut<'_, Result<(), String>>;
+    fn set_mesh_cidr(&self, cidr: String) -> BoxFut<'_, Result<(), String>>;
     fn invite(&self, req: InviteRequest) -> BoxFut<'_, Result<InviteResponse, String>>;
     fn named_code(&self, id: i64) -> BoxFut<'_, Result<String, String>>;
     fn revoke(&self, id: i64) -> BoxFut<'_, Result<(), String>>;
     /// With `revoke_invite`, the invite it joined with stops working too
     fn delete_node(&self, id: i64, revoke_invite: bool) -> BoxFut<'_, Result<(), String>>;
     /// The networks a device may route
-    fn set_routes(
-        &self,
-        id: i64,
-        routes: Vec<retail_proto::route::Ipv4Net>,
-    ) -> BoxFut<'_, Result<(), String>>;
+    fn set_routes(&self, id: i64, routes: Vec<Ipv4Net>) -> BoxFut<'_, Result<(), String>>;
     /// A new key lifetime, or none with `never`
     fn renew(&self, id: i64, never: bool) -> BoxFut<'_, Result<(), String>>;
     fn set_expiry(
@@ -64,6 +62,7 @@ pub trait Backend: Send + Sync + 'static {
     fn set_admin(&self, id: i64, allowed: bool) -> Result<(), String>;
     /// This device's address in the network it hosts, while it is a member
     fn own_ip(&self) -> BoxFut<'_, Option<Ipv4Addr>>;
+    fn own_mesh_cidr(&self) -> BoxFut<'_, Option<Ipv4Net>>;
     /// Prebuilt clients this device can hand out, one per OS and architecture
     fn clients(&self) -> Vec<ClientSource>;
     /// Where uploaded files for a client variant go
@@ -159,6 +158,7 @@ impl WebAdmin {
             .route("/api/status", get(status))
             .route("/api/server/start", post(start))
             .route("/api/server/stop", post(stop))
+            .route("/api/mesh-cidr", post(set_mesh_cidr))
             .route("/api/invites", post(create_invite))
             .route("/api/invites/{id}/code", post(named_code))
             .route("/api/invites/{id}/revoke", post(revoke))
@@ -319,7 +319,7 @@ async fn mesh_allowed(ctx: &Ctx, peer: IpAddr, own: Ipv4Addr) -> bool {
     let IpAddr::V4(ip) = peer.to_canonical() else {
         return false;
     };
-    if ip == own || !retail_proto::in_mesh(ip) {
+    if ip == own {
         return false;
     }
     let admins = ctx.web.backend.admins();
@@ -327,10 +327,14 @@ async fn mesh_allowed(ctx: &Ctx, peer: IpAddr, own: Ipv4Addr) -> bool {
         return false;
     }
     let status = ctx.web.backend.status().await;
-    status
-        .nodes
-        .iter()
-        .any(|n| n.ip == ip && admins.contains(&n.id))
+    let cidr = status.mesh_cidr();
+    // After renumbering, wait for the host tunnel to authenticate the new addresses.
+    cidr.contains(ip)
+        && ctx.web.backend.own_mesh_cidr().await == Some(cidr)
+        && status
+            .nodes
+            .iter()
+            .any(|n| n.ip == ip && admins.contains(&n.id))
 }
 
 /// The one-time sign-in, from a link (`?t=`) or, so the token stays off
@@ -438,6 +442,10 @@ async fn start(State(ctx): State<Ctx>) -> Response {
 
 async fn stop(State(ctx): State<Ctx>) -> Response {
     done(ctx.web.backend.stop().await)
+}
+
+async fn set_mesh_cidr(State(ctx): State<Ctx>, Json(req): Json<MeshCidrRequest>) -> Response {
+    done(ctx.web.backend.set_mesh_cidr(req.mesh_cidr).await)
 }
 
 async fn create_invite(State(ctx): State<Ctx>, Json(req): Json<InviteRequest>) -> Response {

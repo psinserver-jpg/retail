@@ -6,7 +6,10 @@ use super::{BYPASS_MARK, run};
 
 const TABLE: &str = "5254";
 const PRIO_MAIN: &str = "5210";
-const PRIO_TUNNEL: &str = "5230";
+// Let specific routes from policy tables such as Tailscale's (5270) run
+// before this default. Keep the earlier main-table rule for on-link routes.
+const PRIO_TUNNEL: &str = "5330";
+const OLD_PRIO_TUNNEL: &str = "5230";
 // Label routes and rules so cleanup can distinguish them from other policy.
 const PROTOCOL: &str = "242";
 const TUN_METRIC: &str = "50";
@@ -43,14 +46,14 @@ impl Routes {
             ],
         )?;
         Self::main_rule("-4", "add")?;
-        Self::tunnel_rule("-4", "add")?;
+        Self::tunnel_rule("-4", "add", PRIO_TUNNEL)?;
 
         // Install the IPv6 block even when IPv6 is temporarily disabled on interfaces.
         // Kernels without IPv6 have no /proc/net/if_inet6 and cannot add these routes.
         match Self::unreachable_default("-6", "add") {
             Ok(()) => {
                 Self::main_rule("-6", "add")?;
-                Self::tunnel_rule("-6", "add")?;
+                Self::tunnel_rule("-6", "add", PRIO_TUNNEL)?;
             }
             Err(e) if Path::new("/proc/net/if_inet6").exists() => return Err(e),
             Err(_) => {}
@@ -98,30 +101,21 @@ impl Routes {
         )
     }
 
-    fn tunnel_rule(family: &str, action: &str) -> Result<()> {
+    fn tunnel_rule(family: &str, action: &str, priority: &str) -> Result<()> {
         let mark = format!("{BYPASS_MARK:#x}");
         run(
             "ip",
             &[
-                family,
-                "rule",
-                action,
-                "not",
-                "fwmark",
-                &mark,
-                "table",
-                TABLE,
-                "priority",
-                PRIO_TUNNEL,
-                "protocol",
-                PROTOCOL,
+                family, "rule", action, "not", "fwmark", &mark, "table", TABLE, "priority",
+                priority, "protocol", PROTOCOL,
             ],
         )
     }
 
     fn clear_policy() {
         for family in ["-4", "-6"] {
-            let _ = Self::tunnel_rule(family, "del");
+            let _ = Self::tunnel_rule(family, "del", PRIO_TUNNEL);
+            let _ = Self::tunnel_rule(family, "del", OLD_PRIO_TUNNEL);
             let _ = Self::main_rule(family, "del");
             let _ = Self::unreachable_default(family, "del");
         }
@@ -253,7 +247,7 @@ mod tests {
         ip(&["route", "add", "default", "via", "192.0.2.1"]);
         ip(&["tuntap", "add", "dev", "retail0", "mode", "tun"]);
         ip(&["link", "set", "retail0", "up"]);
-        ip(&["addr", "add", "100.64.0.2/10", "dev", "retail0"]);
+        ip(&["addr", "add", "10.23.42.2/24", "dev", "retail0"]);
     }
 
     fn command_output(program: &str, args: &[&str]) -> String {
@@ -276,10 +270,18 @@ mod tests {
     fn tun_loss_keeps_ordinary_traffic_off_the_uplink() {
         isolated("tun_loss_keeps_ordinary_traffic_off_the_uplink", || {
             setup_uplink();
+            // An independent split tunnel looks up its own table before the
+            // default exit (as Tailscale does with its table 52).
+            let split = "100.100.100.100";
+            ip(&["link", "add", "split", "type", "dummy"]);
+            ip(&["link", "set", "split", "up"]);
+            ip(&["route", "add", split, "dev", "split", "table", "52"]);
+            ip(&["rule", "add", "table", "52", "priority", "5270"]);
             let routes = Routes::activate("retail0").unwrap();
             let dest = "203.0.113.8";
             let mark = format!("{BYPASS_MARK:#x}");
             assert!(ip(&["route", "get", dest]).contains("dev retail0"));
+            assert!(ip(&["route", "get", split]).contains("dev split"));
             assert!(ip(&["route", "get", "192.0.2.5"]).contains("dev uplink"));
             ip(&["tuntap", "del", "dev", "retail0", "mode", "tun"]);
 
@@ -288,6 +290,7 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(!lookup.status.success(), "{lookup:?}");
+            assert!(ip(&["route", "get", split]).contains("dev split"));
             assert!(ip(&["route", "get", dest, "mark", &mark]).contains("dev uplink"));
 
             drop(routes);
@@ -359,7 +362,13 @@ mod tests {
             setup_uplink();
             let original_rules = ip(&["rule", "show"]);
             let original_v6_rules = ip(&["-6", "rule", "show"]);
+            for family in ["-4", "-6"] {
+                Routes::tunnel_rule(family, "add", OLD_PRIO_TUNNEL).unwrap();
+            }
             let routes = Routes::activate("retail0").unwrap();
+            for family in ["-4", "-6"] {
+                assert!(!ip(&[family, "rule", "show"]).contains(OLD_PRIO_TUNNEL));
+            }
             assert!(ip(&["route", "get", "203.0.113.8"]).contains("dev retail0"));
             std::mem::forget(routes);
 

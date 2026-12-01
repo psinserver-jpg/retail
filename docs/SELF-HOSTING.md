@@ -28,7 +28,7 @@ Other devices join with `retail up --invite retail1.…`.
 
 **Manage on the web** in the server window (or `retail server web`) opens the admin page in the browser. It turns the server on and off and manages invites and devices. It follows the browser's language (English, Korean, Japanese, Simplified Chinese or Spanish).
 
-- **Where it opens**: only on the server PC, and on devices given **Allow managing from this device** in the ⋯ menu of the device list (while connected to retail, at `http://<the server's 100.64 address>:41180`). It is never open to the internet.
+- **Where it opens**: only on the server PC, and on devices given **Allow managing from this device** in the ⋯ menu of the device list (while connected to retail, at `http://<the server's VPN address>:41180`). It is never open to the internet.
   - On the server PC you get in with a sign-in link that works once, within 2 minutes (other programs on the same PC cannot get in without one).
   - Allowed devices need no sign-in, since retail (WireGuard) vouches for their address.
   - A server-only VPS (`--no-join`) is not a member of the network, so its page opens only on the VPS itself. Use SSH port forwarding to see it from elsewhere (`ssh -L 41180:127.0.0.1:41180 vps`).
@@ -41,6 +41,12 @@ Other devices join with `retail up --invite retail1.…`.
   - An installer carries a reusable invite, so do not pass it around freely. If one leaks, use ⋯ → **New code** on that invite.
   - retail is not code-signed yet, so Windows SmartScreen or macOS Gatekeeper may warn.
   - On a device that already belongs to another network, the installer asks whether to switch. On yes the device leaves its current network cleanly, keeps it in its server list (Settings → **Change server** switches back) and joins this one. To remove retail: run the installed `retail-tray --uninstall` (as administrator).
+
+### VPN address range
+
+Open **Manage on the web → VPN address range** to use the default `100.64.0.0/10` or a private IPv4 range such as `10.87.0.0/24`. Choose a range that does not overlap a local network, advertised subnet, or another VPN used by participating devices.
+
+Update every device before changing an existing network. Updated devices reconnect with the selected range and keep their registrations, names, and invites. Update bookmarks and access rules outside retail that use the old IP addresses. If the web settings were open over the mesh, use the server device to reopen them during the change.
 
 ### Reaching the server from outside
 

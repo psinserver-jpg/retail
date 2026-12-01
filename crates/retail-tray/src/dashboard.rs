@@ -320,11 +320,10 @@ impl Dashboard {
             !busy,
             DashAction::Start,
         );
-        // Restoring a backup happens in the web admin page, which has a file picker
         self.button(
             c,
             t,
-            tr("Restore from a backup…"),
+            tr("Manage on the web"),
             PAD + 158.0,
             y + 18.0,
             w - 158.0,

@@ -8,6 +8,7 @@ pub mod invite;
 pub mod key;
 pub mod listener;
 pub mod local;
+pub mod mesh;
 pub mod package;
 pub mod programs;
 pub mod relay;

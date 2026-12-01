@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use retail_proto::route::Ipv4Net;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -58,8 +59,8 @@ const FIRST_PORT: u16 = 1024;
 /// Who a share of the tables is counted against: a peer by its mesh address.
 /// Other sources come only from peers trusted with many (an exit, a router),
 /// and share one count, so many addresses do not buy many shares.
-fn owner(src: Ipv4Addr) -> Ipv4Addr {
-    if retail_proto::in_mesh(src) {
+fn owner(src: Ipv4Addr, mesh: Ipv4Net) -> Ipv4Addr {
+    if mesh.contains(src) {
         src
     } else {
         Ipv4Addr::UNSPECIFIED
@@ -87,8 +88,8 @@ struct Entry {
     stage: Stage,
 }
 
-#[derive(Default)]
 struct Table {
+    mesh: Ipv4Net,
     conns: HashMap<Conn, Entry>,
     /// (peer's address, our port) → its connection
     ports: HashMap<(Ipv4Addr, u16), Conn>,
@@ -97,10 +98,21 @@ struct Table {
 }
 
 impl Table {
+    fn new(mesh: Ipv4Net) -> Self {
+        Self {
+            mesh,
+            conns: HashMap::new(),
+            ports: HashMap::new(),
+            per_peer: HashMap::new(),
+            next: 0,
+        }
+    }
+
     fn add(&mut self, conn: Conn, syn: Vec<u8>) -> Option<u16> {
         let ip = *conn.peer.ip();
+        let who = owner(ip, self.mesh);
         if self.conns.len() >= MAX_TCP
-            || self.per_peer.get(&owner(ip)).copied().unwrap_or(0) >= MAX_TCP_PER_PEER
+            || self.per_peer.get(&who).copied().unwrap_or(0) >= MAX_TCP_PER_PEER
         {
             return None;
         }
@@ -125,7 +137,7 @@ impl Table {
             },
         );
         self.ports.insert((ip, port), conn);
-        *self.per_peer.entry(owner(ip)).or_default() += 1;
+        *self.per_peer.entry(who).or_default() += 1;
         Some(port)
     }
 
@@ -133,7 +145,7 @@ impl Table {
         let e = self.conns.remove(conn)?;
         let ip = *conn.peer.ip();
         self.ports.remove(&(ip, e.port));
-        uncount(&mut self.per_peer, owner(ip));
+        uncount(&mut self.per_peer, owner(ip, self.mesh));
         Some(e)
     }
 }
@@ -148,17 +160,25 @@ fn uncount(counts: &mut HashMap<Ipv4Addr, usize>, who: Ipv4Addr) {
 }
 
 /// UDP flows by the peer's address and port, counted per owner
-#[derive(Default)]
 struct Flows {
+    mesh: Ipv4Net,
     by_client: HashMap<SocketAddrV4, Udp>,
     per_peer: HashMap<Ipv4Addr, usize>,
 }
 
 impl Flows {
+    fn new(mesh: Ipv4Net) -> Self {
+        Self {
+            mesh,
+            by_client: HashMap::new(),
+            per_peer: HashMap::new(),
+        }
+    }
+
     fn remove(&mut self, client: &SocketAddrV4) {
         if let Some(f) = self.by_client.remove(client) {
             f.task.abort();
-            uncount(&mut self.per_peer, owner(*client.ip()));
+            uncount(&mut self.per_peer, owner(*client.ip(), self.mesh));
         }
     }
 
@@ -179,7 +199,7 @@ impl Flows {
         let oldest = self
             .by_client
             .iter()
-            .filter(|(c, _)| owner(*c.ip()) == from)
+            .filter(|(c, _)| owner(*c.ip(), self.mesh) == from)
             .min_by_key(|(_, f)| f.last.load(Ordering::Relaxed))
             .map(|(c, _)| *c);
         if let Some(c) = oldest {
@@ -198,6 +218,7 @@ struct Udp {
 struct Shared {
     /// The listener the system takes connections on
     me: SocketAddrV4,
+    mesh: Ipv4Net,
     engine: Weak<Engine>,
     rt: tokio::runtime::Handle,
     table: Mutex<Table>,
@@ -222,12 +243,14 @@ impl Forward {
         let SocketAddr::V4(me) = listener.local_addr()? else {
             return Err(io::Error::other("not an IPv4 listener"));
         };
+        let mesh = engine.mesh_cidr();
         let shared = Arc::new(Shared {
             me,
+            mesh,
             engine: Arc::downgrade(engine),
             rt,
-            table: Mutex::default(),
-            udp: Mutex::default(),
+            table: Mutex::new(Table::new(mesh)),
+            udp: Mutex::new(Flows::new(mesh)),
             tasks: Mutex::new(JoinSet::new()),
             pings: AtomicUsize::new(0),
             pings_per_peer: Mutex::default(),
@@ -395,7 +418,7 @@ impl Shared {
                     f.sock.clone()
                 }
                 None => {
-                    let who = owner(h.src);
+                    let who = owner(h.src, self.mesh);
                     flows.make_room(who);
                     let Ok(sock) = udp_socket() else { return };
                     let Ok(reader) = sock.try_clone() else { return };
@@ -423,7 +446,7 @@ impl Shared {
         let Some(icmp) = p.get(h.l4..).filter(|i| i.len() >= 8).map(<[u8]>::to_vec) else {
             return;
         };
-        let who = owner(h.src);
+        let who = owner(h.src, self.mesh);
         {
             let mut per_peer = self.pings_per_peer.lock().unwrap();
             let mine = per_peer.entry(who).or_default();
@@ -983,7 +1006,7 @@ mod tests {
 
     #[test]
     fn ports_are_not_reused_while_taken() {
-        let mut t = Table::default();
+        let mut t = Table::new(retail_proto::mesh::DEFAULT_CIDR);
         let dst: SocketAddrV4 = "203.0.113.80:80".parse().unwrap();
         let a = Conn {
             peer: "100.64.0.2:40000".parse().unwrap(),
@@ -1026,7 +1049,7 @@ mod tests {
     /// Sources outside the mesh (an exit's, a router's) share one peer's share
     #[test]
     fn many_outside_sources_are_one_share() {
-        let mut t = Table::default();
+        let mut t = Table::new("10.23.42.0/24".parse().unwrap());
         let dst: SocketAddrV4 = "203.0.113.80:80".parse().unwrap();
         for i in 0..MAX_TCP_PER_PEER {
             let src = Ipv4Addr::new(10, 0, (i / 250) as u8, (i % 250) as u8 + 1);
@@ -1052,7 +1075,7 @@ mod tests {
         assert!(
             t.add(
                 Conn {
-                    peer: "100.64.0.3:5000".parse().unwrap(),
+                    peer: "10.23.42.3:5000".parse().unwrap(),
                     dst
                 },
                 vec![]
@@ -1065,9 +1088,9 @@ mod tests {
     /// One peer opening flow after flow evicts only its own
     #[tokio::test]
     async fn one_peer_cannot_evict_the_others_udp_flows() {
-        let mut flows = Flows::default();
+        let mut flows = Flows::new(retail_proto::mesh::DEFAULT_CIDR);
         let add = |flows: &mut Flows, client: SocketAddrV4, last: u64| {
-            let who = owner(*client.ip());
+            let who = owner(*client.ip(), flows.mesh);
             flows.make_room(who);
             let task = tokio::spawn(std::future::pending::<()>()).abort_handle();
             let sock = Arc::new(udp_socket().unwrap());

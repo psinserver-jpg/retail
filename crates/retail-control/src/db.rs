@@ -5,6 +5,7 @@
 //! engine would only add code and memory. Endpoints and last-seen times change
 //! often and stay in memory. Nodes report endpoints again whenever they connect.
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,9 +15,10 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
+use retail_proto::Key;
 use retail_proto::api::{RegisterRequest, RegisterResponse};
+use retail_proto::mesh::{self, DEFAULT_CIDR};
 use retail_proto::route::Ipv4Net;
-use retail_proto::{Key, MESH_NETWORK, MESH_PREFIX_LEN};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -35,8 +37,10 @@ struct Store {
     started_at: i64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Data {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh_cidr: Option<Ipv4Net>,
     #[serde(default)]
     next_id: i64,
     #[serde(default)]
@@ -55,6 +59,12 @@ struct Data {
     /// Devices not seen for this many days are removed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remove_inactive_days: Option<u32>,
+}
+
+impl Data {
+    fn mesh_cidr(&self) -> Ipv4Net {
+        self.mesh_cidr.unwrap_or(DEFAULT_CIDR)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -170,6 +180,7 @@ pub enum RegisterError {
     /// The key belongs to a node and the request lacks its token
     KeyInUse,
     AddressSpaceExhausted,
+    ClientUpgradeRequired,
     Internal(anyhow::Error),
 }
 
@@ -201,7 +212,13 @@ fn expiry(days: Option<u32>, exempt: bool, now: i64) -> Option<i64> {
 
 /// Checks a database file, for restoring a backup
 pub fn check(bytes: &[u8]) -> Result<()> {
-    serde_json::from_slice::<Data>(bytes).context("the server data in the backup is damaged")?;
+    let data: Data =
+        serde_json::from_slice(bytes).context("the server data in the backup is damaged")?;
+    let cidr = data.mesh_cidr();
+    mesh::validate(cidr).map_err(anyhow::Error::msg)?;
+    if data.nodes.iter().any(|n| !mesh::is_device_ip(cidr, n.ip)) {
+        anyhow::bail!("the backup contains a device address outside its usable VPN address range");
+    }
     Ok(())
 }
 
@@ -218,12 +235,6 @@ fn random_secret() -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
-fn ip_range() -> (u32, u32) {
-    let base = u32::from(MESH_NETWORK);
-    let size = 1u32 << (32 - MESH_PREFIX_LEN);
-    (base + 1, base + size - 2)
-}
-
 impl Store {
     fn next_id(&mut self) -> i64 {
         self.data.next_id += 1;
@@ -232,9 +243,13 @@ impl Store {
 
     /// Owner-only on Unix. On Windows the daemon restricts the directory instead.
     fn save(&self) -> Result<()> {
+        self.save_data(&self.data)
+    }
+
+    fn save_data(&self, data: &Data) -> Result<()> {
         use std::io::Write;
         let tmp = self.path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(&self.data)?;
+        let bytes = serde_json::to_vec_pretty(data)?;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -262,6 +277,7 @@ impl Db {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         let mut data: Data = data;
+        mesh::validate(data.mesh_cidr()).map_err(anyhow::Error::msg)?;
         // Labels for nodes from before they were stored, oldest first
         data.nodes.sort_by_key(|n| n.id);
         for i in 0..data.nodes.len() {
@@ -285,6 +301,52 @@ impl Db {
                 started_at: now_unix(),
             })),
         })
+    }
+
+    pub fn mesh_cidr(&self) -> Ipv4Net {
+        self.inner.lock().unwrap().data.mesh_cidr()
+    }
+
+    /// Atomically replace the pool and every assigned address. Membership,
+    /// device keys, DNS labels and invites survive the change.
+    pub fn set_mesh_cidr(&self, cidr: Ipv4Net) -> Result<bool> {
+        mesh::validate(cidr).map_err(anyhow::Error::msg)?;
+        let mut s = self.inner.lock().unwrap();
+        if s.data.mesh_cidr() == cidr {
+            return Ok(false);
+        }
+        if let Some(route) = s
+            .data
+            .nodes
+            .iter()
+            .flat_map(|n| &n.routes)
+            .find(|r| r.overlaps(&cidr))
+        {
+            anyhow::bail!("{cidr} overlaps the approved route {route}");
+        }
+        let (first, last) = mesh::host_range(cidr);
+        let dns = u32::from(mesh::dns_ip(cidr));
+        let mut next = s.data.clone();
+        next.mesh_cidr = (cidr != DEFAULT_CIDR).then_some(cidr);
+        next.nodes.sort_by_key(|n| n.id);
+        let kept: HashSet<_> = next
+            .nodes
+            .iter()
+            .filter(|n| mesh::is_device_ip(cidr, n.ip))
+            .map(|n| u32::from(n.ip))
+            .collect();
+        let mut ips = (first..=last).filter(|ip| *ip != dns && !kept.contains(ip));
+        for n in &mut next.nodes {
+            if !kept.contains(&u32::from(n.ip)) {
+                n.ip = Ipv4Addr::from(
+                    ips.next()
+                        .context("the VPN address range is too small for the existing devices")?,
+                );
+            }
+        }
+        s.save_data(&next)?;
+        s.data = next;
+        Ok(true)
     }
 
     /// Only the hash of the returned key is stored
@@ -360,6 +422,10 @@ impl Db {
     pub async fn register(&self, req: &RegisterRequest) -> Result<RegisterResponse, RegisterError> {
         let now = now_unix();
         let mut s = self.inner.lock().unwrap();
+        let cidr = s.data.mesh_cidr();
+        if cidr != DEFAULT_CIDR && !req.configurable_mesh {
+            return Err(RegisterError::ClientUpgradeRequired);
+        }
         let key_hash = hash_secret(req.auth_key.trim());
         if !s
             .data
@@ -376,6 +442,11 @@ impl Db {
         {
             return Err(RegisterError::KeyInUse);
         }
+        let existing = s.data.nodes.iter().position(|n| n.node_key == req.node_key);
+        let ip = match existing {
+            Some(i) => s.data.nodes[i].ip,
+            None => allocate_ip(cidr, &s.data.nodes)?,
+        };
         let key = s
             .data
             .keys
@@ -391,8 +462,7 @@ impl Db {
         let token_hash = hash_secret(&token);
         let hostname = sanitize_hostname(&req.hostname);
         let os = sanitize_os(&req.os);
-        let existing = s.data.nodes.iter().position(|n| n.node_key == req.node_key);
-        let (node_id, ip) = match existing {
+        let node_id = match existing {
             Some(i) => {
                 let id = s.data.nodes[i].id;
                 // A new name gets a free label; it never takes one in use
@@ -410,10 +480,9 @@ impl Db {
                 // Joining again with an invite renews the key
                 n.expires_at = expiry(policy, n.exempt(), now);
                 n.invite_id = Some(key_id);
-                (n.id, n.ip)
+                n.id
             }
             None => {
-                let ip = allocate_ip(&s.data.nodes)?;
                 let id = s.next_id();
                 let label = unique_label(&s.data.nodes, &hostname, id);
                 s.data.nodes.push(NodeRec {
@@ -435,14 +504,14 @@ impl Db {
                     routes: Vec::new(),
                     lan: Vec::new(),
                 });
-                (id, ip)
+                id
             }
         };
         s.save().map_err(RegisterError::Internal)?;
         Ok(RegisterResponse {
             node_id,
             ip,
-            prefix_len: MESH_PREFIX_LEN,
+            prefix_len: cidr.prefix_len(),
             token,
         })
     }
@@ -489,6 +558,10 @@ impl Db {
     }
 
     pub async fn all_nodes(&self) -> Result<Vec<NodeRow>> {
+        Ok(self.all_nodes_with_mesh().1)
+    }
+
+    pub fn all_nodes_with_mesh(&self) -> (Ipv4Net, Vec<NodeRow>) {
         let s = self.inner.lock().unwrap();
         let mut rows: Vec<NodeRow> = s
             .data
@@ -513,7 +586,7 @@ impl Db {
             })
             .collect();
         rows.sort_by_key(|r| r.id);
-        Ok(rows)
+        (s.data.mesh_cidr(), rows)
     }
 
     /// Returns whether the stored endpoints changed
@@ -640,8 +713,10 @@ impl Db {
     }
 
     pub fn set_routes(&self, id: i64, routes: &[Ipv4Net]) -> Result<bool> {
+        let mut s = self.inner.lock().unwrap();
         for r in routes {
-            r.check_route().map_err(anyhow::Error::msg)?;
+            r.check_route_for(s.data.mesh_cidr())
+                .map_err(anyhow::Error::msg)?;
         }
         if routes.len() > retail_proto::route::MAX_ROUTES {
             anyhow::bail!("at most {} networks", retail_proto::route::MAX_ROUTES);
@@ -649,7 +724,6 @@ impl Db {
         let mut routes = routes.to_vec();
         routes.sort();
         routes.dedup();
-        let mut s = self.inner.lock().unwrap();
         let Some(n) = s.data.nodes.iter_mut().find(|n| n.id == id) else {
             return Ok(false);
         };
@@ -785,12 +859,11 @@ impl Db {
     }
 }
 
-fn allocate_ip(nodes: &[NodeRec]) -> Result<Ipv4Addr, RegisterError> {
-    let (first, last) = ip_range();
+fn allocate_ip(cidr: Ipv4Net, nodes: &[NodeRec]) -> Result<Ipv4Addr, RegisterError> {
+    let (first, last) = mesh::host_range(cidr);
     let mut used: Vec<u32> = nodes.iter().map(|n| u32::from(n.ip)).collect();
-    used.sort_unstable();
     // The MagicDNS address is never a device's
-    used.push(u32::from(retail_proto::MAGIC_DNS_IP));
+    used.push(u32::from(mesh::dns_ip(cidr)));
     used.sort_unstable();
     let mut candidate = first;
     for ip in used {
@@ -865,7 +938,83 @@ mod tests {
             hostname: "My Laptop".into(),
             os: "linux".into(),
             token: None,
+            configurable_mesh: true,
         }
+    }
+
+    #[tokio::test]
+    async fn mesh_change_preserves_members_and_is_atomic() {
+        let (db, path) = temp_db().await;
+        let key = db
+            .create_preauth(true, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let a = db.register(&req(&key, 1)).await.unwrap();
+        let b = db.register(&req(&key, 2)).await.unwrap();
+        let cidr = "10.87.0.0/29".parse().unwrap();
+        let route = "10.87.0.0/24".parse().unwrap();
+        db.set_routes(a.node_id, &[route]).unwrap();
+        assert!(db.set_mesh_cidr(cidr).is_err());
+        assert_eq!(db.mesh_cidr(), retail_proto::mesh::DEFAULT_CIDR);
+        db.set_routes(a.node_id, &[]).unwrap();
+        assert!(db.set_mesh_cidr(cidr).unwrap());
+        assert!(!db.set_mesh_cidr(cidr).unwrap());
+
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(db.mesh_cidr(), cidr);
+        assert_eq!(
+            db.node_id_by_token(&a.token).await.unwrap(),
+            Some(a.node_id)
+        );
+        assert_eq!(
+            db.node_id_by_token(&b.token).await.unwrap(),
+            Some(b.node_id)
+        );
+        let nodes = db.all_nodes().await.unwrap();
+        assert_eq!(nodes[0].ip, Ipv4Addr::new(10, 87, 0, 1));
+        assert_eq!(nodes[1].ip, Ipv4Addr::new(10, 87, 0, 2));
+        assert!(db.set_routes(a.node_id, &[route]).is_err());
+        assert!(matches!(
+            db.register(&RegisterRequest {
+                configurable_mesh: false,
+                ..req(&key, 3)
+            })
+            .await,
+            Err(RegisterError::ClientUpgradeRequired)
+        ));
+        let next = db.register(&req(&key, 3)).await.unwrap();
+        assert_eq!(next.ip, Ipv4Addr::new(10, 87, 0, 3));
+        assert_eq!(next.prefix_len, 29);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn mesh_change_keeps_usable_old_addresses() {
+        let (db, path) = temp_db().await;
+        let key = db
+            .create_preauth(true, Duration::from_secs(60))
+            .await
+            .unwrap();
+        db.set_mesh_cidr("10.87.0.0/24".parse().unwrap()).unwrap();
+        for i in 1..=7 {
+            db.register(&req(&key, i)).await.unwrap();
+        }
+        let smaller = "10.87.0.0/29".parse().unwrap();
+        assert!(db.set_mesh_cidr(smaller).is_err());
+        assert_eq!(db.mesh_cidr(), "10.87.0.0/24".parse().unwrap());
+        let nodes = db.all_nodes().await.unwrap();
+        db.delete_node(nodes[0].id, false).await.unwrap();
+        db.delete_node(nodes[1].id, false).await.unwrap();
+        db.set_mesh_cidr(smaller).unwrap();
+        let ips: Vec<_> = db
+            .all_nodes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.ip.octets()[3])
+            .collect();
+        assert_eq!(ips, [3, 4, 5, 1, 2]);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

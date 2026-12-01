@@ -62,6 +62,8 @@
 #   magicdns      A looks up B by name at 100.100.100.100: the name answers
 #                 with B's address, an unknown one with NXDOMAIN, and B's
 #                 address back to its name
+#   mesh-cidr     the server renumbers an existing network; the same devices
+#                 reconnect with DNS and Exit Node on the new range
 #   acl           B is tagged `web` and only TCP 5201 to `tag:web` is allowed:
 #                 A reaches B's port but cannot ping it, B cannot start
 #                 anything towards A, with no rules they no longer see each
@@ -402,7 +404,9 @@ exit_checks() {  # scenario ip_b
         else
             echo "  internet NOT restored after clearing the exit node"; ok=0
         fi
-        [ -z "$(nsx hA ip rule | grep 5230)" ] || { echo "  exit rules left behind"; ok=0; }
+        if nsx hA ip rule | grep -Eq '^(5210|5230|5330):'; then
+            echo "  exit rules left behind"; ok=0
+        fi
     fi
     [ "$ok" = 1 ]
 }
@@ -579,7 +583,7 @@ web_checks() {  # ip_b
 }
 
 # A DNS query to MagicDNS from host A: the answer's address, or rcode=N
-dns_query() {  # name [type]
+dns_query() {  # name [type] [server]
     nsx hA python3 -c '
 import socket, struct, sys
 name, qtype = sys.argv[1], int(sys.argv[2])
@@ -587,7 +591,7 @@ q = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
 q += b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0" + struct.pack(">HH", qtype, 1)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(2)
-s.sendto(q, ("100.100.100.100", 53))
+s.sendto(q, (sys.argv[3], 53))
 r = s.recv(512)
 if r[3] & 15 or r[7] == 0:
     print("rcode=%d answers=%d" % (r[3] & 15, r[7]))
@@ -598,7 +602,34 @@ elif qtype == 12:
         labels.append(r[j + 1:j + 1 + r[j]].decode()); j += 1 + r[j]
     print(".".join(labels))
 else:
-    print(".".join(map(str, r[-4:])))' "$1" "${2:-1}" 2>&1
+    print(".".join(map(str, r[-4:])))' "$1" "${2:-1}" "${3:-100.100.100.100}" 2>&1
+}
+
+mesh_cidr_checks() {  # old ip_b
+    local old=$1 cidr=10.87.0.0/24 got ip_b identity
+    identity=$(srv server status --json | jq -c '[.nodes[] | [.id, .dns_name]]')
+    curl -fsS -m 5 -H 'Content-Type: application/json' -H 'X-Retail-Local: 1' \
+        -H "X-Retail-Token: $(cat "$WORK/server.token")" -d "{\"mesh_cidr\":\"$cidr\"}" \
+        "http://$SERVER_API/server/mesh-cidr" | jq -e --arg range "$cidr" '.mesh_cidr == $range' >/dev/null || return 1
+    for _ in $(seq 100); do
+        ip_b=$(cli B ip 2>/dev/null)
+        [[ $ip_b == 10.87.0.* ]] && break
+        sleep 0.1
+    done
+    [[ $ip_b == 10.87.0.* ]] && wait_ping "$ip_b" 12 >/dev/null || { echo "  mesh did not reconnect in $cidr"; return 1; }
+    [ "$identity" = "$(srv server status --json | jq -c '[.nodes[] | [.id, .dns_name]]')" ] || return 1
+    ! nsx hA ping -c1 -W0.3 "$old" >/dev/null || { echo "  previous address still answers"; return 1; }
+    nsx hA ip link add othervpn type dummy || return 1
+    nsx hA ip addr add 100.65.0.7/10 dev othervpn || return 1
+    nsx hA ip link set othervpn up || return 1
+    nsx hA ip route get 100.100.100.100 | grep -q ' dev othervpn ' || return 1
+    got=$(dns_query b.retail.internal 1 10.87.0.254)
+    [ "$got" = "$ip_b" ] || { echo "  custom DNS replied '$got'"; return 1; }
+    local rev
+    rev=$(echo "$ip_b" | awk -F. '{print $4"."$3"."$2"."$1".in-addr.arpa"}')
+    [ "$(dns_query "$rev" 12 10.87.0.254)" = b.retail.internal ] || return 1
+    echo "  existing members reconnected in $cidr, with DNS and a separate CGNAT route"
+    exit_checks exit "$ip_b"
 }
 
 magicdns_checks() {  # ip_b
@@ -1389,6 +1420,9 @@ run_scenario() {
     if [ "$sc" = magicdns ] && [ "$ok" = 1 ]; then
         magicdns_checks "$ip_b" || ok=0
     fi
+    if [ "$sc" = mesh-cidr ] && [ "$ok" = 1 ]; then
+        mesh_cidr_checks "$ip_b" || ok=0
+    fi
     if [ "$sc" = acl ] && [ "$ok" = 1 ]; then
         acl_checks "$ip_b" || ok=0
     fi
@@ -1567,7 +1601,7 @@ run_scenario() {
 
 [ "${KEEP:-0}" = 1 ] || trap cleanup EXIT
 if [ "$WHICH" = all ]; then
-    set -- direct udp-blocked relay-load symmetric tcp443-only udp443-only ipv6 recover idle-relay failover failover-a failover-b control-drop exit exit-userspace exit-relay exit-offline host-nat host-upnp reality proxy inspect cdn nat64 helper helper-device peer-relay mesh-fallback magicdns acl subnet expire restore server-cli switch install update
+    set -- direct udp-blocked relay-load symmetric tcp443-only udp443-only ipv6 recover idle-relay failover failover-a failover-b control-drop exit exit-userspace exit-relay exit-offline host-nat host-upnp reality proxy inspect cdn nat64 helper helper-device peer-relay mesh-fallback magicdns mesh-cidr acl subnet expire restore server-cli switch install update
 else
     set -- "$WHICH"
 fi

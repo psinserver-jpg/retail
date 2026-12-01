@@ -16,6 +16,9 @@ pub struct RegisterRequest {
     /// alone is public (every member sees it), so it never takes a node over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// The client can join a network using a configurable address range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configurable_mesh: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +67,8 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NetMap {
     pub self_node: Node,
+    #[serde(default = "crate::mesh::default_cidr")]
+    pub mesh_cidr: crate::route::Ipv4Net,
     pub peers: Vec<Node>,
     /// `host:port` entries. Empty means the control server's host on port 3478.
     pub stun_servers: Vec<String>,
@@ -232,6 +237,8 @@ pub struct UpRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_cidr: Option<crate::route::Ipv4Net>,
     pub port: Option<u16>,
     /// `ip:port` or domain other networks reach the server at, when known
     pub public: Option<String>,
@@ -277,6 +284,12 @@ pub struct ServerStatus {
     pub nodes: Vec<ServerNode>,
     pub invites: Vec<ServerInvite>,
     pub last_error: Option<String>,
+}
+
+impl ServerStatus {
+    pub fn mesh_cidr(&self) -> crate::route::Ipv4Net {
+        self.mesh_cidr.unwrap_or(crate::mesh::DEFAULT_CIDR)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -406,6 +419,12 @@ pub struct TunnelRequest {
     pub on: bool,
 }
 
+/// Changes the device address range for the hosted network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshCidrRequest {
+    pub mesh_cidr: String,
+}
+
 fn yes() -> bool {
     true
 }
@@ -493,7 +512,9 @@ pub struct StatusResponse {
 impl StatusResponse {
     /// The selected peer while its traffic is routed through the tunnel.
     pub fn active_exit_node(&self) -> Option<Key> {
-        self.prefs.exit_node.filter(|_| self.exit_routes_active != Some(false))
+        self.prefs
+            .exit_node
+            .filter(|_| self.exit_routes_active != Some(false))
     }
 }
 
@@ -926,6 +947,7 @@ mod tests {
         };
         let nm = ServerMessage::NetMap(NetMap {
             self_node: node.clone(),
+            mesh_cidr: crate::mesh::DEFAULT_CIDR,
             peers: vec![node],
             stun_servers: vec![],
             helper: false,
@@ -941,6 +963,7 @@ mod tests {
         // A netmap from an older server: everything accepted, no names
         let old = r#"{"type":"net_map","self_node":{"id":1,"hostname":"a","os":"linux","node_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","ip":"100.64.0.1","endpoints":[],"online":true},"peers":[],"stun_servers":[]}"#;
         let ServerMessage::NetMap(nm) = serde_json::from_str::<ServerMessage>(old).unwrap();
+        assert_eq!(nm.mesh_cidr, crate::mesh::DEFAULT_CIDR);
         assert_eq!(nm.self_node.accept, crate::acl::Accept::All);
         assert!(!nm.helper);
         assert!(

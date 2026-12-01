@@ -24,6 +24,7 @@ use retail_proto::route::Ipv4Net;
 /// This device, as the destination check sees it
 pub struct Here<'a> {
     pub ip: Ipv4Addr,
+    pub mesh: Ipv4Net,
     /// Offers itself as an exit node
     pub exit: bool,
     /// Networks it routes for the others
@@ -41,6 +42,9 @@ impl Here<'_> {
     fn classify(&self, dst: Ipv4Addr) -> Option<Dest> {
         if dst == self.ip {
             return Some(Dest::Own);
+        }
+        if self.mesh.contains(dst) {
+            return None;
         }
         if self.routes.iter().any(|r| r.contains(dst)) {
             return Some(Dest::Subnet);
@@ -65,7 +69,7 @@ impl Here<'_> {
         matches!(self.classify(dst), Some(Dest::Subnet | Dest::Internet))
             // Whatever a route says: never what only a machine or its link
             // answers, which our own sockets would reach
-            && Ipv4Net::new(dst, 32).is_some_and(|n| n.check_route().is_ok())
+            && Ipv4Net::new(dst, 32).is_some_and(|n| n.check_route_for(self.mesh).is_ok())
     }
 }
 
@@ -275,6 +279,7 @@ fn prune(flows: &mut HashMap<FlowKey, Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use retail_proto::mesh::DEFAULT_CIDR;
 
     const ME: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
     const PEER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
@@ -299,11 +304,13 @@ mod tests {
 
     const PLAIN: Here<'static> = Here {
         ip: ME,
+        mesh: DEFAULT_CIDR,
         exit: false,
         routes: &[],
     };
     const EXIT: Here<'static> = Here {
         ip: ME,
+        mesh: DEFAULT_CIDR,
         exit: true,
         routes: &[],
     };
@@ -335,6 +342,7 @@ mod tests {
         let routes: [Ipv4Net; 1] = ["10.99.0.0/24".parse().unwrap()];
         let router = Here {
             ip: ME,
+            mesh: DEFAULT_CIDR,
             exit: false,
             routes: &routes,
         };
@@ -343,6 +351,18 @@ mod tests {
             &packet(TCP, PEER, Ipv4Addr::new(10, 98, 0, 7), 1000, 22),
             &router
         ));
+    }
+
+    #[test]
+    fn an_approved_route_can_forward_the_old_shared_address_range() {
+        let routes = ["100.70.0.0/24".parse().unwrap()];
+        let router = Here {
+            ip: Ipv4Addr::new(10, 23, 42, 1),
+            mesh: "10.23.42.0/24".parse().unwrap(),
+            exit: false,
+            routes: &routes,
+        };
+        assert!(router.forwarded(Ipv4Addr::new(100, 70, 0, 2)));
     }
 
     #[test]
@@ -356,6 +376,7 @@ mod tests {
         ];
         let router = Here {
             ip: ME,
+            mesh: DEFAULT_CIDR,
             exit: true,
             routes: &routes,
         };
@@ -422,6 +443,7 @@ mod tests {
         let routes: [Ipv4Net; 1] = ["10.99.0.0/24".parse().unwrap()];
         let router = Here {
             ip: ME,
+            mesh: DEFAULT_CIDR,
             exit: false,
             routes: &routes,
         };

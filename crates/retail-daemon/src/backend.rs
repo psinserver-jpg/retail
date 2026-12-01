@@ -66,15 +66,20 @@ impl GatewayState {
     }
 }
 
+enum SessionEvent {
+    Failed(&'static str, watch::Receiver<bool>),
+    Readdress(control::Assignment, watch::Receiver<bool>),
+}
+
 pub struct Backend {
     opts: Options,
     state_path: PathBuf,
     persisted: Arc<Mutex<Persisted>>,
     session: Mutex<Option<Session>>,
     last_error: Arc<std::sync::Mutex<Option<String>>>,
-    /// Fatal errors of session tasks, on which the supervisor restarts the session
-    failures: mpsc::UnboundedSender<&'static str>,
-    failures_rx: Mutex<Option<mpsc::UnboundedReceiver<&'static str>>>,
+    /// Session failures and address changes that require a new tunnel.
+    events: mpsc::UnboundedSender<SessionEvent>,
+    events_rx: Mutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
     /// A network hosted on this device
     pub host: crate::host::Host,
     /// This device as a helper node for a server elsewhere
@@ -130,15 +135,15 @@ impl Backend {
         let usage = crate::usage::Usage::load(&opts.state_dir);
         let device_port = crate::device_port::DevicePort::default();
         device_port.set_wanted(persisted.prefs.open_router_port);
-        let (failures, failures_rx) = mpsc::unbounded_channel();
+        let (events, events_rx) = mpsc::unbounded_channel();
         Ok(Backend {
             opts,
             state_path,
             persisted: Arc::new(Mutex::new(persisted)),
             session: Mutex::new(None),
             last_error: Arc::default(),
-            failures,
-            failures_rx: Mutex::new(Some(failures_rx)),
+            events,
+            events_rx: Mutex::new(Some(events_rx)),
             host,
             helper,
             device_port,
@@ -157,28 +162,50 @@ impl Backend {
     pub fn spawn_supervisor(self: &Arc<Self>) {
         let me = self.clone();
         tokio::spawn(async move {
-            let Some(mut rx) = me.failures_rx.lock().await.take() else {
+            let Some(mut rx) = me.events_rx.lock().await.take() else {
                 return;
             };
             let mut backoff = Duration::from_secs(1);
             let mut last_restart = Instant::now();
-            while let Some(task) = rx.recv().await {
+            while let Some(event) = rx.recv().await {
+                let (stop, mut assignment, failed) = match event {
+                    SessionEvent::Failed(task, stop) => (stop, None, Some(task)),
+                    SessionEvent::Readdress(assignment, stop) => (stop, Some(assignment), None),
+                };
+                if *stop.borrow() {
+                    continue;
+                }
                 if last_restart.elapsed() > HEALTHY_RUN {
                     backoff = Duration::from_secs(1);
                 }
-                tracing::warn!(
-                    "session task '{task}' failed; restarting the session in {backoff:?}"
-                );
+                if let Some(task) = failed {
+                    tracing::warn!(
+                        "session task '{task}' failed; restarting the session in {backoff:?}"
+                    );
+                }
+                let mut restarting = false;
+                let mut delay = failed.map_or(Duration::ZERO, |_| backoff);
                 loop {
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
-                    // Without the settings locked: winding down can take long
-                    me.stop_session().await;
-                    let p = me.persisted.lock().await;
-                    // Turned off, or connected again meanwhile
-                    if !(p.want_running && p.token.is_some()) || me.session.lock().await.is_some() {
+                    tokio::time::sleep(delay).await;
+                    delay = backoff;
+                    let mut p = me.persisted.lock().await;
+                    if !(p.want_running && p.token.is_some())
+                        || (!restarting && *stop.borrow())
+                        || (restarting && me.session.lock().await.is_some())
+                    {
                         break;
                     }
+                    if let Some(next) = assignment {
+                        if let Err(e) = me.save_assignment(&mut p, next) {
+                            tracing::warn!("saving the new VPN address: {e:#}");
+                            me.set_error(Some(format!("saving the new VPN address: {e:#}")));
+                            backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
+                            continue;
+                        }
+                        assignment = None;
+                    }
+                    me.stop_session().await;
+                    restarting = true;
                     match me.start_locked(&p).await {
                         Ok(()) => {
                             tracing::info!("session restarted");
@@ -186,12 +213,22 @@ impl Backend {
                         }
                         Err(e) => tracing::warn!("session restart failed: {e:#}"),
                     }
+                    backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
                 }
                 last_restart = Instant::now();
-                // Other tasks of the same failed session may have reported too
-                while rx.try_recv().is_ok() {}
             }
         });
+    }
+
+    fn save_assignment(&self, p: &mut Persisted, next: control::Assignment) -> Result<()> {
+        let mut updated = p.clone();
+        updated.ip = Some(next.ip);
+        updated.prefix_len = Some(next.cidr.prefix_len());
+        updated.remember_current();
+        updated.save(&self.state_path)?;
+        *p = updated;
+        tracing::info!(ip = %next.ip, cidr = %next.cidr, "received a new VPN address");
+        Ok(())
     }
 
     fn set_error(&self, e: Option<String>) {
@@ -351,6 +388,7 @@ impl Backend {
                     hostname: hostname.clone(),
                     os: std::env::consts::OS.to_string(),
                     token,
+                    configurable_mesh: true,
                 },
             )
             .await;
@@ -636,6 +674,14 @@ impl Backend {
         self.host.status().await
     }
 
+    pub async fn set_mesh_cidr(&self, cidr: &str) -> Result<()> {
+        let cidr = cidr.parse().map_err(anyhow::Error::msg)?;
+        retail_proto::mesh::validate(cidr).map_err(anyhow::Error::msg)?;
+        self.host
+            .set_mesh_cidr(cidr, self.own_mesh_cidr().await)
+            .await
+    }
+
     /// Starts the server on this device and, unless told otherwise, makes
     /// this device the network's first member.
     pub async fn server_start(&self, req: ServerStartRequest) -> Result<()> {
@@ -699,6 +745,19 @@ impl Backend {
         (running && p.server.as_deref() == Some(own.as_str()))
             .then_some(p.ip)
             .flatten()
+    }
+
+    pub async fn own_mesh_cidr(&self) -> Option<Ipv4Net> {
+        let own = self.host.local_url().await?;
+        let p = self.persisted.lock().await;
+        if p.server.as_deref() != Some(own.as_str()) {
+            return None;
+        }
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.engine.mesh_cidr())
     }
 
     pub async fn server_stop(&self) -> Result<()> {
@@ -786,9 +845,11 @@ impl Backend {
         let target = p.target().context("not registered")?;
         let server = target.url.clone();
         let token = p.token.clone().context("not registered")?;
+        let secret = p.secret().context("missing private key")?;
+        let key = Key(PublicKey::from(&secret).to_bytes());
         let engine = Arc::new(
             Engine::new(EngineConfig {
-                private_key: p.secret().context("missing private key")?,
+                private_key: secret,
                 ip: p.ip.context("no IP assigned")?,
                 prefix_len: p.prefix_len.unwrap_or(MESH_PREFIX_LEN),
                 listen_port: self.opts.listen_port,
@@ -798,6 +859,7 @@ impl Backend {
             .await?,
         );
         let (tun, tun_index) = engine.tun_device();
+        let mesh = engine.mesh_cidr();
         // Weak: the session's end must free the engine and its TUN device
         let weak = Arc::downgrade(&engine);
         let userspace: crate::exit::Userspace = Box::new(move |on| match weak.upgrade() {
@@ -805,7 +867,7 @@ impl Backend {
             None => Ok(()),
         });
         let gateway = Arc::new(std::sync::Mutex::new(GatewayState {
-            forwarding: Gateway::new(&tun, tun_index, userspace),
+            forwarding: Gateway::new(&tun, tun_index, mesh, userspace),
             wanted_exit: false,
         }));
         let mut exit_routes = None;
@@ -860,12 +922,18 @@ impl Backend {
             engine.clone().discovery_loop(stun),
             stop.subscribe(),
         );
-        self.spawn(
-            &mut tasks,
-            "control",
-            control::control_loop(engine.clone(), target, token),
-            stop.subscribe(),
-        );
+        let (control_engine, events, control_stop) =
+            (engine.clone(), self.events.clone(), stop.subscribe());
+        tasks.spawn(async move {
+            let event = match control::control_loop(control_engine, target, token, key).await {
+                Ok(next) => SessionEvent::Readdress(next, control_stop),
+                Err(e) => {
+                    tracing::error!("control stopped: {e:#}");
+                    SessionEvent::Failed("control", control_stop)
+                }
+            };
+            let _ = events.send(event);
+        });
         self.spawn(
             &mut tasks,
             "files",
@@ -897,11 +965,13 @@ impl Backend {
         });
         // Registering the domain runs system tools, which can take a moment
         let dns_tun = tun.clone();
-        let dns =
-            tokio::task::spawn_blocking(move || crate::magicdns::SystemDns::configure(&dns_tun))
-                .await
-                .ok()
-                .flatten();
+        let dns_ip = retail_proto::mesh::dns_ip(mesh);
+        let dns = tokio::task::spawn_blocking(move || {
+            crate::magicdns::SystemDns::configure(&dns_tun, dns_ip)
+        })
+        .await
+        .ok()
+        .flatten();
         // Routes and forwarding follow the netmap: what peers route, and what
         // the server approved for this device
         let mut routes = engine.subscribe_routes();
@@ -1022,7 +1092,7 @@ impl Backend {
         mut stop: watch::Receiver<bool>,
     ) -> Result<std::thread::JoinHandle<()>> {
         let last_error = self.last_error.clone();
-        let failures = self.failures.clone();
+        let events = self.events.clone();
         let handle = std::thread::Builder::new()
             .name(format!("retail-{name}"))
             .stack_size(512 * 1024)
@@ -1032,7 +1102,7 @@ impl Backend {
                     Ok(rt) => rt,
                     Err(e) => {
                         *last_error.lock().unwrap() = Some(format!("{name}: {e}"));
-                        let _ = failures.send(name);
+                        let _ = events.send(SessionEvent::Failed(name, stop));
                         return;
                     }
                 };
@@ -1060,7 +1130,7 @@ impl Backend {
                     }
                     tracing::error!("{name} stopped: {e:#}");
                     *last_error.lock().unwrap() = Some(format!("{name}: {e:#}"));
-                    let _ = failures.send(name);
+                    let _ = events.send(SessionEvent::Failed(name, stop));
                 }
             })
             .with_context(|| format!("starting thread {name}"))?;
@@ -1078,7 +1148,7 @@ impl Backend {
         F: Future<Output = Result<()>> + Send + 'static,
     {
         let last_error = self.last_error.clone();
-        let failures = self.failures.clone();
+        let events = self.events.clone();
         tasks.spawn(async move {
             if let Err(e) = fut.await {
                 if *stop.borrow() {
@@ -1087,7 +1157,7 @@ impl Backend {
                 }
                 tracing::error!("{name} stopped: {e:#}");
                 *last_error.lock().unwrap() = Some(format!("{name}: {e:#}"));
-                let _ = failures.send(name);
+                let _ = events.send(SessionEvent::Failed(name, stop));
             }
         });
     }

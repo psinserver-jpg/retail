@@ -709,12 +709,41 @@ impl Host {
         out
     }
 
+    pub async fn set_mesh_cidr(
+        &self,
+        cidr: retail_proto::route::Ipv4Net,
+        active: Option<retail_proto::route::Ipv4Net>,
+    ) -> Result<()> {
+        let running = self.running.lock().await;
+        let old = match running.as_ref() {
+            Some(r) => r.server.mesh_cidr(),
+            None => retail_control::saved_mesh_cidr(&self.dir, None).await?,
+        };
+        if cidr == old {
+            return Ok(());
+        }
+        if active.is_some_and(|mesh| mesh != old) {
+            bail!("wait for this device to reconnect with the current VPN address range");
+        }
+        if let Some(local) = local_networks().into_iter().find(|net| net.overlaps(&cidr)) {
+            bail!("{cidr} overlaps this device's network {local}");
+        }
+        if let Some(r) = running.as_ref() {
+            return r.server.set_mesh_cidr(cidr);
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        crate::state::secure_dir(&self.dir);
+        retail_control::saved_mesh_cidr(&self.dir, Some(cidr)).await?;
+        Ok(())
+    }
+
     pub async fn status(&self) -> ServerStatus {
         let running = self.running.lock().await;
         let last_error = self.last_error.lock().unwrap().clone();
         let Some(r) = running.as_ref() else {
             return ServerStatus {
                 last_error,
+                mesh_cidr: retail_control::saved_mesh_cidr(&self.dir, None).await.ok(),
                 ..Default::default()
             };
         };
@@ -728,6 +757,7 @@ impl Host {
         let invites = r.server.keys().await.unwrap_or_default();
         let (key_expiry_days, remove_inactive_days) = r.server.expiry_settings();
         ServerStatus {
+            mesh_cidr: Some(r.server.mesh_cidr()),
             key_expiry_days,
             remove_inactive_days,
             running: true,
@@ -1186,10 +1216,12 @@ pub fn local_networks() -> Vec<retail_proto::route::Ipv4Net> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
+    let tun = crate::happy::active_tun();
     ifaces
         .into_iter()
+        .filter(|i| !tun.as_ref().is_some_and(|tun| tun.is_interface(i)))
         .filter_map(|i| match i.addr {
-            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !retail_proto::in_mesh(v4.ip) => {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => {
                 let len = u32::from(v4.netmask).leading_ones() as u8;
                 retail_proto::route::Ipv4Net::new(v4.ip, len)
             }
@@ -1202,8 +1234,10 @@ pub fn lan_ips() -> Vec<IpAddr> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
+    let tun = crate::happy::active_tun();
     let mut ips: Vec<IpAddr> = ifaces
         .into_iter()
+        .filter(|i| !tun.as_ref().is_some_and(|tun| tun.is_interface(i)))
         .map(|i| i.ip())
         .filter(|ip| match ip {
             IpAddr::V4(v4) => {

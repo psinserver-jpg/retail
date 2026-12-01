@@ -5,10 +5,11 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use retail_proto::route::Ipv4Net;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 
@@ -23,6 +24,53 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 type Resolved = HashMap<(String, u16), Vec<SocketAddr>>;
 
 static RESOLVED: Mutex<Option<Resolved>> = Mutex::new(None);
+
+/// One TUN session is active in the daemon. Dials to its hosts use the
+/// tunnel, and local endpoint discovery ignores the interface's addresses.
+pub struct ActiveTun {
+    cidr: Ipv4Net,
+    ip: Ipv4Addr,
+    name: String,
+    index: Option<u32>,
+}
+
+static ACTIVE_TUN: Mutex<Option<Arc<ActiveTun>>> = Mutex::new(None);
+
+pub struct TunGuard(Arc<ActiveTun>);
+
+impl TunGuard {
+    pub fn activate(cidr: Ipv4Net, ip: Ipv4Addr, name: String, index: Option<u32>) -> Self {
+        let active = Arc::new(ActiveTun {
+            cidr,
+            ip,
+            name,
+            index,
+        });
+        *ACTIVE_TUN.lock().unwrap() = Some(active.clone());
+        Self(active)
+    }
+}
+
+impl Drop for TunGuard {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_TUN.lock().unwrap();
+        if active.as_ref().is_some_and(|tun| Arc::ptr_eq(tun, &self.0)) {
+            *active = None;
+        }
+    }
+}
+
+pub fn active_tun() -> Option<Arc<ActiveTun>> {
+    ACTIVE_TUN.lock().unwrap().clone()
+}
+
+impl ActiveTun {
+    pub fn is_interface(&self, iface: &if_addrs::Interface) -> bool {
+        self.index.is_some_and(|index| iface.index == Some(index))
+            || (!self.name.is_empty() && iface.name == self.name)
+            || iface.ip() == self.ip
+    }
+}
 
 async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let key = (host.to_string(), port);
@@ -58,7 +106,7 @@ async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     }
 }
 
-async fn connect_one(addr: SocketAddr) -> io::Result<TcpStream> {
+async fn connect_one(addr: SocketAddr, mesh: Option<Ipv4Net>) -> io::Result<TcpStream> {
     let sock = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -66,8 +114,10 @@ async fn connect_one(addr: SocketAddr) -> io::Result<TcpStream> {
     };
     // A server's mesh address (a device hosting the network) is reached
     // through the tunnel; everything else around it
-    let mesh = matches!(addr, SocketAddr::V4(v4) if retail_proto::in_mesh(*v4.ip()));
-    if !mesh && let Err(e) = crate::exit::bypass(socket2::SockRef::from(&sock), addr.is_ipv6()) {
+    let through_mesh = matches!(addr.ip().to_canonical(), std::net::IpAddr::V4(v4) if mesh.is_some_and(|mesh| mesh.contains(v4)));
+    if !through_mesh
+        && let Err(e) = crate::exit::bypass(socket2::SockRef::from(&sock), addr.is_ipv6())
+    {
         tracing::debug!("marking control socket: {e}");
     }
     sock.connect(addr).await
@@ -165,12 +215,12 @@ pub async fn nat64_prefix() -> Option<[u8; 12]> {
 
 /// A usable IPv4 address other than the mesh's
 fn has_ipv4() -> bool {
+    let tun = active_tun();
     if_addrs::get_if_addrs().is_ok_and(|ifs| {
-        ifs.iter().any(|i| match i.ip() {
-            std::net::IpAddr::V4(v4) => {
-                !v4.is_loopback() && !v4.is_link_local() && !retail_proto::in_mesh(v4)
-            }
-            _ => false,
+        ifs.iter().any(|i| {
+            matches!(i.ip(), std::net::IpAddr::V4(v4)
+                if !v4.is_loopback() && !v4.is_link_local() && !retail_proto::in_mesh(v4))
+                && !tun.as_ref().is_some_and(|tun| tun.is_interface(i))
         })
     })
 }
@@ -220,9 +270,10 @@ pub async fn connect_addrs(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     let mut attempts: JoinSet<io::Result<TcpStream>> = JoinSet::new();
     let mut pending = addrs.iter().copied();
     let mut last_err = None;
+    let mesh = active_tun().map(|tun| tun.cidr);
     let start = |attempts: &mut JoinSet<_>, addr: SocketAddr| {
         attempts.spawn(async move {
-            match tokio::time::timeout(ATTEMPT_TIMEOUT, connect_one(addr)).await {
+            match tokio::time::timeout(ATTEMPT_TIMEOUT, connect_one(addr, mesh)).await {
                 Ok(r) => r,
                 Err(_) => Err(io::Error::new(
                     io::ErrorKind::TimedOut,

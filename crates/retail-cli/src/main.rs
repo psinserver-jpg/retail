@@ -1036,6 +1036,9 @@ fn print_acl(st: &ServerStatus) {
 }
 
 fn print_server(st: &ServerStatus) {
+    if let Some(cidr) = st.mesh_cidr {
+        println!("VPN range: {cidr}");
+    }
     if !st.running {
         println!("server:  not running (retail server start)");
         if let Some(e) = &st.last_error {

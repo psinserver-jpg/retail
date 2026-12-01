@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -5,9 +6,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use futures_util::{Sink, SinkExt, StreamExt};
 use retail_proto::DEFAULT_STUN_PORT;
+use retail_proto::Key;
 use retail_proto::api::{
-    ApiError, ClientMessage, RegisterRequest, RegisterResponse, ServerMessage,
+    ApiError, ClientMessage, NetMap, RegisterRequest, RegisterResponse, ServerMessage,
 };
+use retail_proto::mesh::{self, CAPABILITY_HEADER};
+use retail_proto::route::Ipv4Net;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -91,10 +95,45 @@ pub async fn register(target: &Target, req: &RegisterRequest) -> Result<Register
             .unwrap_or_default();
         bail!("registration rejected (HTTP {}): {msg}", resp.status);
     }
-    serde_json::from_slice(&resp.body).context("parsing registration response")
+    let resp: RegisterResponse =
+        serde_json::from_slice(&resp.body).context("parsing registration response")?;
+    let cidr = Ipv4Net::new(resp.ip, resp.prefix_len).context("invalid VPN address range")?;
+    validate_assignment(cidr, resp.ip)?;
+    Ok(resp)
 }
 
-pub async fn control_loop(engine: Arc<Engine>, target: Target, token: String) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Assignment {
+    pub ip: Ipv4Addr,
+    pub cidr: Ipv4Net,
+}
+
+fn validate_assignment(cidr: Ipv4Net, ip: Ipv4Addr) -> Result<()> {
+    mesh::validate(cidr).map_err(anyhow::Error::msg)?;
+    if !mesh::is_device_ip(cidr, ip) {
+        bail!("{ip} is not a usable device address in {cidr}");
+    }
+    Ok(())
+}
+
+fn assignment_change(nm: &NetMap, key: Key, current: Assignment) -> Result<Option<Assignment>> {
+    if nm.self_node.node_key != key {
+        bail!("the server returned another device's network map");
+    }
+    let next = Assignment {
+        ip: nm.self_node.ip,
+        cidr: nm.mesh_cidr,
+    };
+    validate_assignment(next.cidr, next.ip)?;
+    Ok((next != current).then_some(next))
+}
+
+pub async fn control_loop(
+    engine: Arc<Engine>,
+    target: Target,
+    token: String,
+    key: Key,
+) -> Result<Assignment> {
     let mut backoff = Duration::from_secs(1);
     let mut relay_out = engine
         .take_relay_out()
@@ -118,14 +157,16 @@ pub async fn control_loop(engine: Arc<Engine>, target: Target, token: String) ->
                 _ => true,
             })
             .collect();
-        match run_once(&engine, &target, &token, &mut relay_out).await {
-            Ok(()) => tracing::info!("control connection closed by server"),
+        let result = run_once(&engine, &target, &token, key, &mut relay_out).await;
+        engine.control_connected.store(false, Ordering::Relaxed);
+        match result {
+            Ok(Some(assignment)) => return Ok(assignment),
+            Ok(None) => tracing::info!("control connection closed by server"),
             Err(e) => {
                 tracing::warn!("control connection: {e:#}");
                 problem(&engine, &e);
             }
         }
-        engine.control_connected.store(false, Ordering::Relaxed);
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
@@ -179,20 +220,22 @@ async fn run_once(
     engine: &Engine,
     target: &Target,
     token: &str,
+    key: Key,
     relay_out: &mut crate::engine::RelayOut,
-) -> Result<()> {
+) -> Result<Option<Assignment>> {
     let server = target.url.as_str();
     let mut req = poll_url(server)?.into_client_request()?;
     req.headers_mut().insert(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {token}"))?,
     );
+    req.headers_mut()
+        .insert(CAPABILITY_HEADER, HeaderValue::from_static("1"));
     let dialed = crate::transport::dial_reporting(target, |e| problem(engine, e)).await?;
     // Its mesh address is no STUN server for the tunnel's own socket
-    if let Some(addr) = dialed
-        .server_addr
-        .filter(|a| !matches!(a, std::net::SocketAddr::V4(v4) if retail_proto::in_mesh(*v4.ip())))
-    {
+    if let Some(addr) = dialed.server_addr.filter(
+        |a| !matches!(a, std::net::SocketAddr::V4(v4) if engine.mesh_cidr().contains(*v4.ip())),
+    ) {
         engine.set_control_addr(addr);
     }
     match dialed.server_addr {
@@ -214,15 +257,16 @@ async fn run_once(
         })?
         .with_context(|| format!("connecting to {server}"))?
         .0;
-    let result = session(engine, ws, relay_out).await;
+    let result = session(engine, ws, key, relay_out).await;
     engine.set_control_via(None);
     result
 }
 async fn session<S>(
     engine: &Engine,
     ws: tokio_tungstenite::WebSocketStream<S>,
+    key: Key,
     relay_out: &mut crate::engine::RelayOut,
-) -> Result<()>
+) -> Result<Option<Assignment>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -271,6 +315,10 @@ where
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_inbound = Instant::now();
+    let current = Assignment {
+        ip: engine.self_ip(),
+        cidr: engine.mesh_cidr(),
+    };
 
     let mut relay_rx = crate::engine::RelayRx::new();
     // Biased so a relay frame delays control traffic by at most the frame being written
@@ -283,12 +331,25 @@ where
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<ServerMessage>(&text) {
                         Ok(ServerMessage::NetMap(nm)) => {
                             tracing::debug!(peers = nm.peers.len(), "netmap received");
+                            if let Some(assignment) = assignment_change(&nm, key, current)? {
+                                // Keep listening for a corrected assignment while this range
+                                // conflicts with one of the device's local networks.
+                                if let Err(e) = Engine::validate_mesh_network(assignment.cidr) {
+                                    engine.control_connected.store(false, Ordering::Relaxed);
+                                    problem(engine, &e);
+                                    continue;
+                                }
+                                return Ok(Some(assignment));
+                            }
+                            if !engine.control_connected.swap(true, Ordering::Relaxed) {
+                                engine.set_control_problem(None);
+                            }
                             engine.apply_netmap(nm);
                         }
                         Err(e) => tracing::warn!("bad server message: {e}"),
                     },
                     Some(Ok(Message::Binary(frame))) => engine.receive_relay(&frame, &mut relay_rx).await,
-                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Ok(Message::Close(_))) | None => return Ok(None),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.into()),
                 }
