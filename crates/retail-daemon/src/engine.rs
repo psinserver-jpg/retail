@@ -1065,8 +1065,9 @@ impl Engine {
     }
 
     pub fn set_exit_node(&self, key: Option<Key>) {
+        let mut peers = self.peers.write().unwrap();
         *self.exit_pref.lock().unwrap() = key;
-        self.peers.write().unwrap().select_exit(key);
+        peers.select_exit(key);
     }
 
     /// Finds a peer by mesh IP, node key (base64) or hostname. Hostnames are
@@ -1257,7 +1258,7 @@ impl Engine {
             .collect();
 
         let mut kick = Vec::new();
-        let table = {
+        let mut table = {
             let old = self.peers.read().unwrap();
             let mut table = PeerTable::default();
             for node in &nm.peers {
@@ -1319,7 +1320,6 @@ impl Engine {
                     tracing::info!(peer = %p.info.lock().unwrap().hostname, "peer removed");
                 }
             }
-            table.select_exit(*self.exit_pref.lock().unwrap());
             table.routes = accepted
                 .iter()
                 .filter_map(|(r, k)| Some((*r, table.by_key.get(k)?.clone())))
@@ -1330,7 +1330,13 @@ impl Engine {
             table.routed = Some(table.routes.iter().map(|(r, _)| *r).collect());
             table
         };
-        *self.peers.write().unwrap() = table;
+        {
+            let mut peers = self.peers.write().unwrap();
+            // Use the current choice when publishing a new netmap, even if
+            // the user changed it while the table was being built.
+            table.select_exit(*self.exit_pref.lock().unwrap());
+            *peers = table;
+        }
         let state = RouteState {
             own: own_routes.to_vec(),
             accepted: accepted.iter().map(|(r, _)| *r).collect(),

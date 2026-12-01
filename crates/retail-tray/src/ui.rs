@@ -515,6 +515,9 @@ impl Ui {
             View::Status(s) => match (s.state, s.control_connected) {
                 (BackendState::NeedsLogin, _) => (tr("Login needed"), t.amber),
                 (BackendState::Stopped, _) => (tr("Disconnected"), t.gray),
+                (BackendState::Running, _) if s.prefs.exit_node.is_some() && s.exit_routes_active == Some(false) => {
+                    (tr("Exit Node routing failed"), t.red)
+                }
                 (BackendState::Running, true) => match exit_in_use(s) {
                     Some((_, false)) => (tr("Connected · internet via exit node"), t.accent),
                     Some((_, true)) => (tr("Exit node offline · internet blocked"), t.red),
@@ -734,7 +737,7 @@ impl Ui {
                 }
                 _ => path,
             };
-            let in_use = s.prefs.exit_node == Some(p.node_key);
+            let in_use = s.active_exit_node() == Some(p.node_key);
             let (detail, detail_color) = match (in_use, p.online && p.exit_node) {
                 (true, true) => (
                     trf("{detail} · used as exit node", &[("detail", &detail)]),
@@ -1114,7 +1117,7 @@ pub fn reason_text(r: FailReason) -> Option<(&'static str, &'static str)> {
 }
 
 fn exit_in_use(s: &StatusResponse) -> Option<(String, bool)> {
-    let key = s.prefs.exit_node?;
+    let key = s.active_exit_node()?;
     Some(match s.peers.iter().find(|p| p.node_key == key) {
         Some(p) => (p.hostname.clone(), !(p.online && p.exit_node)),
         None => (String::new(), true),

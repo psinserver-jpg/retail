@@ -379,6 +379,9 @@ impl App {
             ))];
         };
         let (state, color) = match s.state {
+            BackendState::Running if s.prefs.exit_node.is_some() && s.exit_routes_active == Some(false) => {
+                ("● connected, Exit Node routing failed", Color::Yellow)
+            }
             BackendState::Running if s.control_connected => ("● connected", Color::Green),
             BackendState::Running => ("● connected, server unreachable", Color::Yellow),
             BackendState::Stopped => ("○ disconnected", Color::Gray),
@@ -443,7 +446,7 @@ impl App {
 
     fn network(&mut self, f: &mut Frame, area: Rect) {
         let Some(s) = &self.status else { return };
-        let exit = s.prefs.exit_node;
+        let exit = s.active_exit_node();
         let rows = s.peers.iter().map(|p| {
             let name = if p.dns_name.is_empty() {
                 p.hostname.clone()

@@ -177,20 +177,22 @@ async fn main() -> Result<()> {
     })?);
     backend.spawn_supervisor();
     backend.spawn_usage();
-    if let Some(web) = web::start(backend.clone(), state_dir.clone(), args.web_port).await {
-        let _ = backend.web.set(web);
-    }
     // The local API answers first, while what was running before comes back:
     // an installer or the tray app waits for it, and a hosted server, the
     // tunnel and the router's ports can take long to come up
     let listener = tokio::net::TcpListener::bind(args.api)
         .await
         .with_context(|| format!("binding local API on {}", args.api))?;
+    #[cfg(target_os = "linux")]
+    backend.cleanup_stale_exit_routes().await;
     tracing::info!("local API on http://{}", args.api);
     #[cfg(target_os = "macos")]
     let unix = local_api::bind_unix(args.api)?;
     let token = Arc::new(local_token::write_new().context("writing the local API token")?);
     let admin = Arc::new(local_token::write_admin().context("writing the administrator token")?);
+    if let Some(web) = web::start(backend.clone(), state_dir.clone(), args.web_port).await {
+        let _ = backend.web.set(web);
+    }
 
     let api = args.api;
     let b = backend.clone();

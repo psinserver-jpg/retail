@@ -9,6 +9,7 @@ use retail_proto::api::{
     BackendState, InviteRequest, InviteResponse, Prefs, PrefsRequest, RegisterRequest, SelfStatus,
     ServerStartRequest, ServerStatus, StatusResponse, UpRequest,
 };
+use retail_proto::route::Ipv4Net;
 use retail_proto::{Key, MESH_PREFIX_LEN};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
@@ -36,14 +37,33 @@ struct Session {
     /// Tasks that watch `stop` and undo what they set up (router ports), so
     /// they are given a moment to finish before the rest is cut short
     graceful: JoinSet<()>,
+    /// Wait for any in-flight OS route updates before a replacement session starts.
+    route_task: tokio::task::JoinHandle<()>,
     threads: Vec<std::thread::JoinHandle<()>>,
     stop: watch::Sender<bool>,
     /// Exit-node routing (we use an exit), undone on drop
     exit_routes: Option<ClientRoutes>,
     /// Forwarding for the mesh (we are an exit node or route networks)
-    gateway: Arc<std::sync::Mutex<Gateway>>,
+    gateway: Arc<std::sync::Mutex<GatewayState>>,
     /// The system sends MagicDNS names to us while this lives
     _dns: Option<crate::magicdns::SystemDns>,
+}
+
+struct GatewayState {
+    forwarding: Gateway,
+    wanted_exit: bool,
+}
+
+impl GatewayState {
+    fn reconcile(&mut self, engine: &Engine, routes: &[Ipv4Net]) -> Result<()> {
+        let was_advertised = self.forwarding.exit();
+        let result = self.forwarding.set(self.wanted_exit, routes);
+        let active = self.forwarding.exit();
+        if was_advertised != active {
+            engine.set_advertise_exit(active);
+        }
+        result
+    }
 }
 
 pub struct Backend {
@@ -77,6 +97,8 @@ pub struct Backend {
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// How long `status` waits for a session being started or stopped
 const STATUS_WAIT: Duration = Duration::from_secs(1);
+/// Retry a failed exit offer even if the netmap stays the same.
+const GATEWAY_RETRY: Duration = Duration::from_secs(10);
 /// A session that ran this long before failing resets the restart backoff
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 
@@ -176,10 +198,19 @@ impl Backend {
         *self.last_error.lock().unwrap() = e;
     }
 
+    /// Call after taking the local API listener, before accepting requests.
+    #[cfg(target_os = "linux")]
+    pub async fn cleanup_stale_exit_routes(&self) {
+        let p = self.persisted.lock().await;
+        if !p.want_running || p.token.is_none() || p.prefs.exit_node.is_none() {
+            crate::exit::cleanup_stale_client_routes();
+        }
+    }
+
     /// Brings the tunnel back up after a restart if the user left it up
     pub async fn start_if_wanted(&self) -> Result<()> {
         let p = self.persisted.lock().await;
-        if p.want_running && p.token.is_some() {
+        if p.want_running && p.token.is_some() && self.session.lock().await.is_none() {
             self.start_locked(&p).await?;
         }
         Ok(())
@@ -437,6 +468,7 @@ impl Backend {
     pub async fn set_prefs(&self, req: PrefsRequest, admin: bool) -> Result<()> {
         let mut p = self.persisted.lock().await;
         let mut session = self.session.lock().await;
+        let sets_exit = req.exit_node.is_some() || req.advertise_exit_node.is_some();
         let mut prefs = p.prefs.clone();
         if let Some(name) = req.exit_node.as_deref().map(str::trim) {
             prefs.exit_node = if name.is_empty() || name.eq_ignore_ascii_case("none") {
@@ -488,14 +520,9 @@ impl Backend {
             // administrator's may receive a Windows sign-in, which would
             // otherwise be another user's or the computer's
             prefs.proxy_sign_in = admin && prefs.proxy.as_deref().is_some_and(|p| p != "off");
-            crate::proxy::set_preference(prefs.proxy.as_deref(), prefs.proxy_sign_in);
         }
         if let Some(on) = req.auto_update {
             prefs.auto_update = on;
-            // Turned on with a newer release already known: install it now
-            if on && !p.prefs.auto_update && self.updater.status().available {
-                let _ = self.updater.start_install();
-            }
         }
         if prefs.exit_node.is_some() && prefs.advertise_exit_node {
             anyhow::bail!("a device cannot use an exit node and be one at the same time");
@@ -505,22 +532,66 @@ impl Backend {
             crate::exit::can_offer_exit().context("offering this device as an exit node")?;
         }
         let restart = prefs.memory_limit_mb != p.prefs.memory_limit_mb;
-        p.prefs = prefs;
-        p.save(&self.state_path)?;
-        self.device_port.set_wanted(p.prefs.open_router_port);
-        if let Some(s) = session.as_mut()
-            && !restart
-        {
-            let result = apply_exit_prefs(s, &p.prefs);
-            drop(session);
-            return result;
-        }
-        drop(session);
+        let start_update = prefs.auto_update && !p.prefs.auto_update;
+        let mut next = p.clone();
+        next.prefs = prefs;
+
         if restart && p.want_running && p.token.is_some() {
+            let was_running = session.is_some();
+            drop(session);
             // Buffer sizes are fixed when the data plane starts
             self.stop_session().await;
-            self.start_locked(&p).await?;
+            if req.proxy.is_some() {
+                crate::proxy::set_preference(next.prefs.proxy.as_deref(), next.prefs.proxy_sign_in);
+            }
+            let result = self
+                .start_locked_with_exit(&next, true)
+                .await
+                .and_then(|()| next.save(&self.state_path));
+            if let Err(error) = result {
+                self.stop_session().await;
+                if req.proxy.is_some() {
+                    crate::proxy::set_preference(p.prefs.proxy.as_deref(), p.prefs.proxy_sign_in);
+                }
+                if was_running && let Err(restore) = self.start_locked(&p).await {
+                    return Err(
+                        error.context(format!("restoring the previous session: {restore:#}"))
+                    );
+                }
+                return Err(error);
+            }
+        } else if let Some(s) = session.as_mut() {
+            let apply = |s: &mut Session, prefs: &Prefs| {
+                apply_exit_prefs(&s.engine, &mut s.exit_routes, &s.gateway, prefs)
+            };
+            let result = if sets_exit {
+                apply(s, &next.prefs).and_then(|()| next.save(&self.state_path))
+            } else {
+                next.save(&self.state_path)
+            };
+            if let Err(error) = result {
+                if sets_exit && let Err(restore) = apply(s, &p.prefs) {
+                    self.set_error(Some(format!(
+                        "restoring previous exit-node settings: {restore:#}"
+                    )));
+                    return Err(error.context(format!(
+                        "restoring previous exit-node settings: {restore:#}"
+                    )));
+                }
+                return Err(error);
+            }
+            apply_session_prefs(&s.engine, &next.prefs);
+        } else {
+            next.save(&self.state_path)?;
         }
+        *p = next;
+        if req.proxy.is_some() {
+            crate::proxy::set_preference(p.prefs.proxy.as_deref(), p.prefs.proxy_sign_in);
+        }
+        if start_update && self.updater.status().available {
+            let _ = self.updater.start_install();
+        }
+        self.device_port.set_wanted(p.prefs.open_router_port);
         Ok(())
     }
 
@@ -682,16 +753,23 @@ impl Backend {
         s.graceful.shutdown().await;
         // Wait for every task so the TUN device is released before a new session reuses its name
         s.tasks.shutdown().await;
+        let _ = s.route_task.await;
         for t in s.threads {
             let _ = tokio::task::spawn_blocking(move || t.join()).await;
         }
+        drop(s.exit_routes);
+        drop(s.gateway);
         drop(s.engine);
         tracing::info!("session stopped");
     }
 
     async fn start_locked(&self, p: &Persisted) -> Result<()> {
+        self.start_locked_with_exit(p, false).await
+    }
+
+    async fn start_locked_with_exit(&self, p: &Persisted, require_exit: bool) -> Result<()> {
         self.set_error(None);
-        match self.start_session(p).await {
+        match self.start_session(p, require_exit).await {
             Ok(s) => {
                 *self.session.lock().await = Some(s);
                 Ok(())
@@ -703,7 +781,7 @@ impl Backend {
         }
     }
 
-    async fn start_session(&self, p: &Persisted) -> Result<Session> {
+    async fn start_session(&self, p: &Persisted, require_exit: bool) -> Result<Session> {
         drop(self.teardown.lock().await);
         let target = p.target().context("not registered")?;
         let server = target.url.clone();
@@ -719,6 +797,32 @@ impl Backend {
             })
             .await?,
         );
+        let (tun, tun_index) = engine.tun_device();
+        // Weak: the session's end must free the engine and its TUN device
+        let weak = Arc::downgrade(&engine);
+        let userspace: crate::exit::Userspace = Box::new(move |on| match weak.upgrade() {
+            Some(engine) => engine.set_userspace_forwarding(on),
+            None => Ok(()),
+        });
+        let gateway = Arc::new(std::sync::Mutex::new(GatewayState {
+            forwarding: Gateway::new(&tun, tun_index, userspace),
+            wanted_exit: false,
+        }));
+        let mut exit_routes = None;
+        let mut last_route_error = None;
+        if let Err(e) = apply_exit_prefs(&engine, &mut exit_routes, &gateway, &p.prefs) {
+            if require_exit {
+                return Err(e);
+            }
+            // A daemon restart should still restore the mesh if exit setup fails.
+            let message = format!("{e:#}");
+            tracing::warn!("{message}");
+            if gateway.lock().unwrap().wanted_exit {
+                last_route_error = Some(message.clone());
+            }
+            self.set_error(Some(message));
+        }
+        apply_session_prefs(&engine, &p.prefs);
 
         let mut tasks = JoinSet::new();
         let stun = control::default_stun_server(&server);
@@ -792,48 +896,61 @@ impl Backend {
             }
         });
         // Registering the domain runs system tools, which can take a moment
-        let tun = engine.tun_device().0;
-        let dns = tokio::task::spawn_blocking(move || crate::magicdns::SystemDns::configure(&tun))
-            .await
-            .ok()
-            .flatten();
-        let (tun, tun_index) = engine.tun_device();
-        // Weak: the session's end must free the engine and its TUN device
-        let weak = Arc::downgrade(&engine);
-        let userspace: crate::exit::Userspace = Box::new(move |on| match weak.upgrade() {
-            Some(engine) => engine.set_userspace_forwarding(on),
-            None => Ok(()),
-        });
-        let gateway = Arc::new(std::sync::Mutex::new(Gateway::new(
-            &tun, tun_index, userspace,
-        )));
+        let dns_tun = tun.clone();
+        let dns =
+            tokio::task::spawn_blocking(move || crate::magicdns::SystemDns::configure(&dns_tun))
+                .await
+                .ok()
+                .flatten();
         // Routes and forwarding follow the netmap: what peers route, and what
         // the server approved for this device
         let mut routes = engine.subscribe_routes();
+        let engine_weak = Arc::downgrade(&engine);
         let (gw, last_error) = (gateway.clone(), self.last_error.clone());
-        tasks.spawn(async move {
+        let mut routes_stop = stop.subscribe();
+        let route_task = tokio::spawn(async move {
             let mut subnets = SubnetRoutes::new(&tun, tun_index);
-            loop {
+            while !*routes_stop.borrow_and_update() {
                 let state = routes.borrow_and_update().clone();
                 let gw = gw.clone();
+                let Some(engine) = engine_weak.upgrade() else {
+                    break;
+                };
                 let result = tokio::task::spawn_blocking(move || {
                     let mut g = gw.lock().unwrap();
-                    let exit = g.exit();
                     let forwarding = g
-                        .set(exit, &state.own)
+                        .reconcile(&engine, &state.own)
                         .context("routing networks for the mesh");
+                    let retry = g.wanted_exit && !g.forwarding.exit();
                     drop(g);
+                    drop(engine);
                     let routes = subnets.set(&state.accepted);
-                    (forwarding.and(routes), subnets)
+                    (forwarding.and(routes), subnets, retry)
                 })
                 .await;
-                let Ok((result, back)) = result else { break };
+                let Ok((result, back, retry)) = result else {
+                    break;
+                };
                 subnets = back;
                 if let Err(e) = result {
-                    tracing::warn!("{e:#}");
-                    *last_error.lock().unwrap() = Some(format!("{e:#}"));
+                    let message = format!("{e:#}");
+                    if last_route_error.as_ref() != Some(&message) {
+                        tracing::warn!("{message}");
+                        *last_error.lock().unwrap() = Some(message.clone());
+                    }
+                    last_route_error = Some(message);
+                } else if let Some(previous) = last_route_error.take() {
+                    let mut error = last_error.lock().unwrap();
+                    if error.as_ref() == Some(&previous) {
+                        *error = None;
+                    }
                 }
-                if routes.changed().await.is_err() {
+                let changed = tokio::select! {
+                    _ = routes_stop.changed() => break,
+                    changed = routes.changed() => changed,
+                    _ = tokio::time::sleep(GATEWAY_RETRY), if retry => Ok(()),
+                };
+                if changed.is_err() {
                     break;
                 }
             }
@@ -881,23 +998,18 @@ impl Backend {
                 }
             }
         });
-        let mut session = Session {
+        Ok(Session {
             engine,
             started: Instant::now(),
             tasks,
             graceful,
+            route_task,
             threads,
             stop,
-            exit_routes: None,
+            exit_routes,
             gateway,
             _dns: dns,
-        };
-        if let Err(e) = apply_exit_prefs(&mut session, &p.prefs) {
-            // The mesh still works, so only report the exit-node problem
-            tracing::warn!("{e:#}");
-            self.set_error(Some(format!("{e:#}")));
-        }
-        Ok(session)
+        })
     }
 
     /// Runs a data-plane stage on its own OS thread with a single-threaded
@@ -1036,6 +1148,7 @@ impl Backend {
                 peers
             }),
             last_error: self.last_error.lock().unwrap().clone(),
+            exit_routes_active: Some(session.is_some_and(|s| s.exit_routes.is_some())),
             prefs: Prefs {
                 // Without the password: status needs no token
                 proxy: p.prefs.proxy.as_deref().map(|u| {
@@ -1099,46 +1212,53 @@ fn saved_servers(p: &Persisted) -> Vec<retail_proto::api::SavedServer> {
     out
 }
 
-/// Brings exit-node routing and forwarding in line with `prefs`
-fn apply_exit_prefs(s: &mut Session, prefs: &Prefs) -> Result<()> {
-    let (tun, tun_index) = s.engine.tun_device();
-    s.engine.upload.set_mbit(prefs.upload_limit_mbit);
-    s.engine.set_relay_others(prefs.relay_for_others);
-    s.engine.set_exit_node(prefs.exit_node);
-    let mut result = Ok(());
-    match (prefs.exit_node.is_some(), s.exit_routes.is_some()) {
-        (true, false) => match ClientRoutes::activate(&tun, tun_index) {
-            Ok(r) => {
-                s.exit_routes = Some(r);
-                // Re-pin sockets to the physical interface (Windows/macOS)
-                s.engine.refresh_bypass();
-                s.engine.control_reset.notify_one();
-            }
-            Err(e) => {
-                // Without the routes traffic keeps its normal path rather than failing closed, so report it
-                result = Err(e.context("routing traffic through the exit node"));
-            }
-        },
-        (false, true) => {
-            s.exit_routes = None;
-            s.engine.refresh_bypass();
-            s.engine.control_reset.notify_one();
-        }
-        _ => {}
-    }
-    let own = s.engine.subscribe_routes().borrow().own.clone();
-    let mut gateway = s.gateway.lock().unwrap();
-    if gateway.exit() != prefs.advertise_exit_node
-        && let Err(e) = gateway.set(prefs.advertise_exit_node, &own)
-        && result.is_ok()
+/// Select the exit peer only after the OS routes for it are installed.
+fn apply_exit_prefs(
+    engine: &Engine,
+    exit_routes: &mut Option<ClientRoutes>,
+    gateway: &std::sync::Mutex<GatewayState>,
+    prefs: &Prefs,
+) -> Result<()> {
+    let new_routes = if prefs.exit_node.is_some() && exit_routes.is_none() {
+        let (tun, tun_index) = engine.tun_device();
+        Some(
+            ClientRoutes::activate(&tun, tun_index)
+                .context("routing traffic through the exit node")?,
+        )
+    } else {
+        None
+    };
     {
-        result = Err(e.context("offering this device as an exit node"));
+        let mut gateway = gateway.lock().unwrap();
+        if gateway.wanted_exit != prefs.advertise_exit_node
+            || gateway.forwarding.exit() != prefs.advertise_exit_node
+        {
+            gateway.wanted_exit = prefs.advertise_exit_node;
+            let own = engine.subscribe_routes().borrow().own.clone();
+            gateway
+                .reconcile(engine, &own)
+                .context("configuring exit-node forwarding")?;
+        }
     }
-    s.engine.set_advertise_exit(gateway.exit());
-    drop(gateway);
-    s.engine
-        .set_advertise_routes(prefs.advertise_routes.clone());
-    result
+    engine.set_exit_node(prefs.exit_node);
+    let changed = if let Some(routes) = new_routes {
+        *exit_routes = Some(routes);
+        true
+    } else {
+        prefs.exit_node.is_none() && exit_routes.take().is_some()
+    };
+    if changed {
+        // Re-pin sockets to the physical interface (Windows/macOS).
+        engine.refresh_bypass();
+        engine.control_reset.notify_one();
+    }
+    Ok(())
+}
+
+fn apply_session_prefs(engine: &Engine, prefs: &Prefs) {
+    engine.upload.set_mbit(prefs.upload_limit_mbit);
+    engine.set_relay_others(prefs.relay_for_others);
+    engine.set_advertise_routes(prefs.advertise_routes.clone());
 }
 
 /// The helper role's key and link secret, one set per registration: a network
@@ -1158,6 +1278,83 @@ fn helper_dir(state_dir: &std::path::Path, p: &Persisted) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_prefs_save_keeps_the_previous_exit_node() {
+        let dir = std::env::temp_dir().join(format!("retail-exit-save-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let mut state = Persisted::default();
+        let key = Key([7; 32]);
+        state.prefs.exit_node = Some(key);
+        state.save(&path).unwrap();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+
+        let backend = Backend::new(Options {
+            state_dir: dir.clone(),
+            listen_port: 0,
+            tun_name: None,
+            memory_limit_mb: None,
+        })
+        .unwrap();
+        let result = backend
+            .set_prefs(
+                PrefsRequest {
+                    exit_node: Some(String::new()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await;
+        let live = backend.status().await.prefs.exit_node;
+        let saved = Persisted::load(&path).unwrap().prefs.exit_node;
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(live, Some(key));
+        assert_eq!(saved, Some(key));
+    }
+
+    #[tokio::test]
+    async fn failed_memory_restart_keeps_the_previous_exit_node_on_disk() {
+        let dir = std::env::temp_dir().join(format!("retail-exit-restart-{}", std::process::id()));
+        let path = dir.join("state.json");
+        // A missing private key makes session startup fail before opening a TUN device.
+        let mut state = Persisted {
+            server: Some("https://example.com".into()),
+            token: Some("test-token".into()),
+            want_running: true,
+            ..Default::default()
+        };
+        let key = Key([7; 32]);
+        state.prefs.exit_node = Some(key);
+        state.save(&path).unwrap();
+
+        let backend = Backend::new(Options {
+            state_dir: dir.clone(),
+            listen_port: 0,
+            tun_name: None,
+            memory_limit_mb: None,
+        })
+        .unwrap();
+        let result = backend
+            .set_prefs(
+                PrefsRequest {
+                    exit_node: Some(String::new()),
+                    memory_limit_mb: Some(8),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await;
+        let live = backend.status().await.prefs;
+        let saved = Persisted::load(&path).unwrap().prefs;
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(live.exit_node, Some(key));
+        assert_eq!(saved.exit_node, Some(key));
+        assert_eq!(saved.memory_limit_mb, None);
+    }
 
     #[test]
     fn each_registration_has_its_own_helper_identity() {

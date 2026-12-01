@@ -27,15 +27,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::{Context, Result, bail};
 use retail_proto::route::Ipv4Net;
 
+#[cfg(target_os = "linux")]
+mod linux_client;
+
+#[cfg(target_os = "linux")]
+pub fn cleanup_stale_client_routes() {
+    linux_client::cleanup_stale();
+}
+
 /// "RTL" in ASCII
 #[cfg(target_os = "linux")]
 pub const BYPASS_MARK: u32 = 0x0052_544c;
-#[cfg(target_os = "linux")]
-const TABLE: &str = "5254";
-#[cfg(target_os = "linux")]
-const PRIO_MAIN: &str = "5210";
-#[cfg(target_os = "linux")]
-const PRIO_TUNNEL: &str = "5230";
 
 /// 0 when not pinned
 #[cfg(target_os = "windows")]
@@ -154,6 +156,8 @@ fn run_quiet(program: &str, args: &[&str]) -> bool {
 
 /// Routes all internet traffic into the TUN device until dropped
 pub struct ClientRoutes {
+    #[cfg(target_os = "linux")]
+    _linux: linux_client::Routes,
     #[allow(dead_code)]
     tun: String,
     #[allow(dead_code)]
@@ -170,178 +174,19 @@ impl ClientRoutes {
         let mut routes = ClientRoutes {
             tun: tun.to_string(),
             tun_index,
+            #[cfg(target_os = "linux")]
+            _linux: linux_client::Routes::activate(tun)?,
             #[cfg(target_os = "macos")]
             installed: Vec::new(),
             #[cfg(target_os = "macos")]
             ipv6_alias: false,
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         routes.cleanup();
+        #[cfg(not(target_os = "linux"))]
         routes.install()?;
         tracing::info!(tun, "exit node routes installed");
         Ok(routes)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn install(&self) -> Result<()> {
-        let mark = format!("{BYPASS_MARK:#x}");
-        run(
-            "ip",
-            &[
-                "-4", "route", "replace", "default", "dev", &self.tun, "table", TABLE,
-            ],
-        )?;
-        run(
-            "ip",
-            &[
-                "-4",
-                "rule",
-                "add",
-                "table",
-                "main",
-                "suppress_prefixlength",
-                "0",
-                "priority",
-                PRIO_MAIN,
-            ],
-        )?;
-        run(
-            "ip",
-            &[
-                "-4",
-                "rule",
-                "add",
-                "not",
-                "fwmark",
-                &mark,
-                "table",
-                TABLE,
-                "priority",
-                PRIO_TUNNEL,
-            ],
-        )?;
-        // IPv6 cannot go through the IPv4-only tunnel, so block it rather than leak
-        let v6 = run(
-            "ip",
-            &[
-                "-6",
-                "route",
-                "replace",
-                "unreachable",
-                "default",
-                "table",
-                TABLE,
-            ],
-        )
-        .and_then(|()| {
-            run(
-                "ip",
-                &[
-                    "-6",
-                    "rule",
-                    "add",
-                    "table",
-                    "main",
-                    "suppress_prefixlength",
-                    "0",
-                    "priority",
-                    PRIO_MAIN,
-                ],
-            )
-        })
-        .and_then(|()| {
-            run(
-                "ip",
-                &[
-                    "-6",
-                    "rule",
-                    "add",
-                    "not",
-                    "fwmark",
-                    &mark,
-                    "table",
-                    TABLE,
-                    "priority",
-                    PRIO_TUNNEL,
-                ],
-            )
-        });
-        if let Err(e) = v6 {
-            tracing::debug!("IPv6 exit rules not installed (no IPv6?): {e:#}");
-        }
-        // Replies to our marked sockets carry no mark, and restoring it from the
-        // connection lets strict reverse-path filtering accept them
-        let _ = run("sysctl", &["-qw", "net.ipv4.conf.all.src_valid_mark=1"]);
-        let connmark = run_quiet("iptables", &["-t", "mangle", "-N", "RETAIL-MARK"])
-            | run_quiet("iptables", &["-t", "mangle", "-F", "RETAIL-MARK"]);
-        let ok = connmark
-            && run_quiet(
-                "iptables",
-                &[
-                    "-t",
-                    "mangle",
-                    "-A",
-                    "RETAIL-MARK",
-                    "-m",
-                    "mark",
-                    "--mark",
-                    &mark,
-                    "-j",
-                    "CONNMARK",
-                    "--save-mark",
-                ],
-            )
-            && run_quiet(
-                "iptables",
-                &["-t", "mangle", "-I", "OUTPUT", "1", "-j", "RETAIL-MARK"],
-            )
-            && run_quiet(
-                "iptables",
-                &[
-                    "-t",
-                    "mangle",
-                    "-I",
-                    "PREROUTING",
-                    "1",
-                    "-j",
-                    "CONNMARK",
-                    "--restore-mark",
-                ],
-            );
-        if !ok {
-            tracing::warn!(
-                "iptables unavailable: with strict rp_filter, replies to the daemon may be dropped while an exit node is in use"
-            );
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn cleanup(&self) {
-        for fam in ["-4", "-6"] {
-            for prio in [PRIO_MAIN, PRIO_TUNNEL] {
-                while run_quiet("ip", &[fam, "rule", "del", "priority", prio]) {}
-            }
-            run_quiet("ip", &[fam, "route", "flush", "table", TABLE]);
-        }
-        while run_quiet(
-            "iptables",
-            &["-t", "mangle", "-D", "OUTPUT", "-j", "RETAIL-MARK"],
-        ) {}
-        while run_quiet(
-            "iptables",
-            &[
-                "-t",
-                "mangle",
-                "-D",
-                "PREROUTING",
-                "-j",
-                "CONNMARK",
-                "--restore-mark",
-            ],
-        ) {}
-        run_quiet("iptables", &["-t", "mangle", "-F", "RETAIL-MARK"]);
-        run_quiet("iptables", &["-t", "mangle", "-X", "RETAIL-MARK"]);
     }
 
     #[cfg(target_os = "windows")]
@@ -442,6 +287,7 @@ impl ClientRoutes {
     fn cleanup(&self) {}
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Drop for ClientRoutes {
     fn drop(&mut self) {
         self.cleanup();

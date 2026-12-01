@@ -553,7 +553,7 @@ async fn main() -> Result<()> {
                 println!("no device offers itself as an exit node");
             }
             for p in exits {
-                let used = st.prefs.exit_node == Some(p.node_key);
+                let used = st.active_exit_node() == Some(p.node_key);
                 println!(
                     "{:<16} {:<20} {}{}",
                     p.ip.to_string(),
@@ -1271,7 +1271,7 @@ fn print_status(st: &StatusResponse) {
             println!("         endpoints {}", eps.join(", "));
         }
     }
-    if let Some(key) = st.prefs.exit_node {
+    if let Some(key) = st.active_exit_node() {
         match st.peers.iter().find(|p| p.node_key == key) {
             Some(p) if p.online && p.exit_node => println!(
                 "exit:    {} {} (all internet traffic goes through it)",
@@ -1286,6 +1286,8 @@ fn print_status(st: &StatusResponse) {
                 key.short()
             ),
         }
+    } else if let Some(key) = st.prefs.exit_node {
+        println!("exit:    {} configured (tunnel routes inactive)", key.short());
     }
     if st.prefs.advertise_exit_node {
         println!("offer:   this device is an exit node for the others");

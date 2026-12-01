@@ -452,6 +452,9 @@ pub struct StatusResponse {
     pub last_error: Option<String>,
     #[serde(default)]
     pub prefs: Prefs,
+    /// Whether the configured Exit Node routes are installed. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_routes_active: Option<bool>,
     /// Bytes, where the OS reports it
     #[serde(default)]
     pub memory_peak: Option<u64>,
@@ -485,6 +488,13 @@ pub struct StatusResponse {
     /// Files other devices want to send, waiting for an answer
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_offers: Vec<FileOffer>,
+}
+
+impl StatusResponse {
+    /// The selected peer while its traffic is routed through the tunnel.
+    pub fn active_exit_node(&self) -> Option<Key> {
+        self.prefs.exit_node.filter(|_| self.exit_routes_active != Some(false))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

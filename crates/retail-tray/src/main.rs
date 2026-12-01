@@ -2082,6 +2082,7 @@ mod preview {
             },
             file_offers: Vec::new(),
             last_error: None,
+            exit_routes_active: None,
             prefs: retail_proto::api::Prefs {
                 // `exit` routes internet traffic through desktop-home
                 exit_node: matches!(state, "exit" | "exit-menu").then_some(Key([2; 32])),

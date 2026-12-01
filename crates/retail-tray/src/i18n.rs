@@ -210,6 +210,7 @@ const TABLE: &[[&str; 5]] = &[
     ["Disconnecting…", "끊는 중…", "切断中…", "正在断开…", "Desconectando…"],
     ["Connected · internet via exit node", "연결됨 · Exit node로 인터넷 사용", "接続済み · 出口ノード経由でインターネット", "已连接 · 通过出口节点上网", "Conectado · internet por nodo de salida"],
     ["Exit node offline · internet blocked", "Exit node 꺼짐 · 인터넷 차단됨", "出口ノードがオフ · インターネット遮断中", "出口节点离线 · 已阻断上网", "Nodo de salida apagado · internet bloqueado"],
+    ["Exit Node routing failed", "Exit Node 경로 설정 실패", "出口ノードの経路設定に失敗", "出口节点路由设置失败", "Falló la ruta del nodo de salida"],
     ["Connected · can't reach the server", "연결됨 · 서버에 닿지 않음", "接続済み · サーバーに到達できません", "已连接 · 无法访问服务器", "Conectado · sin acceso al servidor"],
     ["Click to copy", "눌러서 복사", "クリックでコピー", "点击复制", "Pulsa para copiar"],
     ["No other devices yet.", "아직 다른 기기가 없습니다.", "まだ他のデバイスはありません。", "还没有其他设备。", "Aún no hay otros dispositivos."],
