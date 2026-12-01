@@ -1143,6 +1143,36 @@ mod macos {
             Ok(index)
         }
     }
+
+    #[test]
+    #[ignore = "changes system routing on a disposable macOS machine"]
+    fn system_exit_keeps_the_physical_default_route() {
+        use std::net::Ipv4Addr;
+
+        let physical = default_interface().unwrap();
+        let device = tun_rs::DeviceBuilder::new()
+            .ipv4(Ipv4Addr::new(100, 64, 0, 1), 10, None)
+            .build_sync()
+            .unwrap();
+        let tun = device.name().unwrap();
+        let exit = super::ClientRoutes::activate(&tun, 0).unwrap();
+
+        assert_eq!(
+            default_interface().unwrap(),
+            physical,
+            "the tunnel route hid the physical default route"
+        );
+        for addr in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(198, 51, 100, 23)] {
+            assert_eq!(super::macos_route_interface(addr).as_deref(), Some(tun.as_str()));
+        }
+
+        drop(exit);
+        assert_ne!(
+            super::macos_route_interface(Ipv4Addr::new(198, 51, 100, 23)).as_deref(),
+            Some(tun.as_str()),
+            "the tunnel route remained after disabling the exit node"
+        );
+    }
 }
 
 #[cfg(test)]
