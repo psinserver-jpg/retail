@@ -606,11 +606,15 @@ else:
 }
 
 mesh_cidr_checks() {  # old ip_b
-    local old=$1 cidr=10.87.0.0/24 got ip_b identity
+    local old=$1 cidr=10.87.0.0/24 got ip_b identity link
+    local web=http://127.0.0.1:41180 jar="$WORK/mesh-cidr.cookie"
     identity=$(srv server status --json | jq -c '[.nodes[] | [.id, .dns_name]]')
-    curl -fsS -m 5 -H 'Content-Type: application/json' -H 'X-Retail-Local: 1' \
-        -H "X-Retail-Token: $(cat "$WORK/server.token")" -d "{\"mesh_cidr\":\"$cidr\"}" \
-        "http://$SERVER_API/server/mesh-cidr" | jq -e --arg range "$cidr" '.mesh_cidr == $range' >/dev/null || return 1
+    link=$(srv server web --print 2>/dev/null) || return 1
+    curl -fsS -m 5 -c "$jar" -o /dev/null "$link" || return 1
+    curl -fsS -m 5 -b "$jar" -H 'Content-Type: application/json' -H 'X-Retail-Web: 1' \
+        -d "{\"mesh_cidr\":\"$cidr\"}" -o /dev/null "$web/api/mesh-cidr" || return 1
+    curl -fsS -m 5 -b "$jar" "$web/api/status" \
+        | jq -e --arg range "$cidr" '.server.mesh_cidr == $range' >/dev/null || return 1
     for _ in $(seq 100); do
         ip_b=$(cli B ip 2>/dev/null)
         [[ $ip_b == 10.87.0.* ]] && break
