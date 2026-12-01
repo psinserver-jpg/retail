@@ -1210,12 +1210,16 @@ mod macos {
                 .args(["-n", "get", "-inet6", addr])
                 .output()
                 .unwrap();
+            let output = String::from_utf8_lossy(&route.stdout);
+            let interface = output
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("interface:"))
+                .map(str::trim);
+            let no_route = interface.is_none()
+                && String::from_utf8_lossy(&route.stderr).contains("not in table");
             assert!(
-                route.status.success()
-                    && String::from_utf8_lossy(&route.stdout).lines().any(|line| {
-                        line.trim().strip_prefix("interface:").map(str::trim) == Some(tun.as_str())
-                    }),
-                "IPv6 destination {addr} was not routed to the IPv4-only tunnel"
+                no_route || interface == Some(tun.as_str()),
+                "IPv6 destination {addr} had an outside route: {route:?}"
             );
         }
 
