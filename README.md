@@ -31,7 +31,7 @@ Download the installer for your system from [Releases](https://github.com/r2adkr
 | System | Installer |
 |---|---|
 | Windows | `retail-windows-x86_64.exe` |
-| macOS (Apple silicon and Intel) | `retail-macos.dmg`: open it, then open `retail.app` |
+| macOS (Apple silicon and Intel) | Open `retail-macos.dmg`, then open **Install retail** |
 | Ubuntu, Debian (PC) | `retail-linux-x86_64.deb` |
 | Ubuntu, Debian on 64-bit ARM (Raspberry Pi 3/4/5) | `retail-linux-aarch64.deb` |
 | 32-bit ARM (Raspberry Pi OS 32-bit) | `retail-linux-arm.deb` |

@@ -133,8 +133,7 @@ fn send(ip: Ipv4Addr, path: &Path) -> Result<bool, String> {
 
 /// Streams the accepted file from the daemon into Downloads
 fn receive(api: SocketAddr, id: u64, name: &str) -> Result<PathBuf, String> {
-    let s = crate::api::open_post(api, &format!("/files/{id}/accept"))?;
-    s.set_read_timeout(Some(Duration::from_secs(90))).ok();
+    let s = crate::api::open_post(api, &format!("/files/{id}/accept"), Duration::from_secs(90))?;
     let mut reader = BufReader::new(s);
     let mut status = String::new();
     reader.read_line(&mut status).map_err(|e| e.to_string())?;

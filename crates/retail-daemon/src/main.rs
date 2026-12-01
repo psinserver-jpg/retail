@@ -187,6 +187,8 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding local API on {}", args.api))?;
     tracing::info!("local API on http://{}", args.api);
+    #[cfg(target_os = "macos")]
+    let unix = local_api::bind_unix(args.api)?;
     let token = Arc::new(local_token::write_new().context("writing the local API token")?);
     let admin = Arc::new(local_token::write_admin().context("writing the administrator token")?);
 
@@ -260,10 +262,30 @@ async fn main() -> Result<()> {
 
     let shutdown_backend = backend.clone();
     let updater = backend.updater.clone();
-    // The peer's address lets Linux tell who is asking (local_api::local_user)
-    let app = local_api::router(backend, token, admin, api)
-        .into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app)
+    let app = local_api::router(backend, token, admin, api);
+    #[cfg(target_os = "macos")]
+    let (unix_stop, unix_stopped) = tokio::sync::oneshot::channel();
+    #[cfg(target_os = "macos")]
+    let unix_task = match unix {
+        Some((listener, path)) => {
+            let app = app.clone();
+            let task = tokio::spawn(async move {
+                let _path = path;
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = unix_stopped.await;
+                    })
+                    .await
+            });
+            Some(task)
+        }
+        None => None,
+    };
+    // The peer's address lets Linux tell who is asking (local_api::local_user).
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = shutdown_signal() => {}
@@ -274,6 +296,17 @@ async fn main() -> Result<()> {
             // Nothing comes back up behind the shutdown
             resume.abort();
             shutdown_backend.shutdown().await;
+            #[cfg(target_os = "macos")]
+            {
+                let _ = unix_stop.send(());
+                if let Some(task) = unix_task {
+                    match task.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!("local API socket: {e}"),
+                        Err(e) => tracing::warn!("local API socket task: {e}"),
+                    }
+                }
+            }
         })
         .await?;
     if updater.restarting() {

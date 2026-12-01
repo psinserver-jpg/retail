@@ -38,7 +38,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>retail</string>
 <key>CFBundleIdentifier</key><string>dev.retail.installer</string>
-<key>CFBundleName</key><string>retail</string>
+<key>CFBundleName</key><string>Install retail</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>retail</string>
 </dict></plist>

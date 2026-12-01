@@ -312,6 +312,7 @@ enum AclCmd {
 struct Client {
     http: reqwest::Client,
     base: String,
+    unix: bool,
 }
 
 impl Client {
@@ -319,10 +320,7 @@ impl Client {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<T> {
-        let mut req = req.header("X-Retail-Local", "1");
-        if let Some(token) = retail_proto::local::read_token() {
-            req = req.header(retail_proto::local::TOKEN_HEADER, token);
-        }
+        let req = req.header("X-Retail-Local", "1");
         let resp = req
             .send()
             .await
@@ -352,14 +350,18 @@ impl Client {
         path: &str,
         body: Option<&T>,
     ) -> Result<R> {
-        if let Ok(addr) = self
-            .base
-            .trim_start_matches("http://")
-            .parse::<std::net::SocketAddr>()
+        if !self.unix
+            && let Ok(addr) = self
+                .base
+                .trim_start_matches("http://")
+                .parse::<std::net::SocketAddr>()
         {
             retail_proto::local::check_listener(addr).map_err(anyhow::Error::msg)?;
         }
         let mut req = self.http.post(format!("{}{path}", self.base));
+        if let Some(token) = retail_proto::local::read_token() {
+            req = req.header(retail_proto::local::TOKEN_HEADER, token);
+        }
         if let Some(admin) = retail_proto::local::read_admin_token() {
             req = req.header(retail_proto::local::ADMIN_HEADER, admin);
         }
@@ -373,9 +375,21 @@ impl Client {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let http = reqwest::Client::builder();
+    #[cfg(target_os = "macos")]
+    let (http, unix) = match cli.api.parse() {
+        Ok(addr) => match retail_proto::local::macos_socket(addr)? {
+            Some(path) => (http.unix_socket(path), true),
+            None => (http, false),
+        },
+        Err(_) => (http, false),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let unix = false;
     let client = Client {
-        http: reqwest::Client::new(),
+        http: http.build()?,
         base: format!("http://{}", cli.api),
+        unix,
     };
 
     match cli.cmd {

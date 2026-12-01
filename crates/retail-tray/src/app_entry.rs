@@ -249,7 +249,7 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{bundled, in_app, open, refresh};
+pub use imp::{APP, bundled, in_app, open, refresh};
 
 #[cfg(target_os = "linux")]
 mod imp {

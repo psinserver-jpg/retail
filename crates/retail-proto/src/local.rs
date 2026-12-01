@@ -12,6 +12,39 @@ pub const TOKEN_HEADER: &str = "x-retail-token";
 /// Carries the administrator token, for what only administrators/root may do
 pub const ADMIN_HEADER: &str = "x-retail-admin";
 
+/// The system daemon's socket, in a directory only root can modify.
+#[cfg(target_os = "macos")]
+pub fn macos_socket_path(addr: std::net::SocketAddr) -> Option<PathBuf> {
+    addr.ip()
+        .is_loopback()
+        .then(|| PathBuf::from(format!("/var/run/retail-api-{}-{}.sock", addr.ip(), addr.port())))
+}
+
+/// Older daemons and unprivileged development instances still use TCP.
+#[cfg(target_os = "macos")]
+pub fn macos_socket(addr: std::net::SocketAddr) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let Some(path) = macos_socket_path(addr) else {
+        return Ok(None);
+    };
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(m)
+            if m.file_type().is_socket()
+                && m.uid() == 0
+                && path.parent().is_some_and(crate::programs::root_only) =>
+        {
+            Ok(Some(path))
+        }
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a root-owned retail API socket", path.display()),
+        )),
+    }
+}
+
 pub fn token_path() -> PathBuf {
     if let Some(p) = std::env::var_os("RETAIL_API_TOKEN_FILE") {
         return PathBuf::from(p);

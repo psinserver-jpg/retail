@@ -398,6 +398,30 @@ pub fn spawn(
     tx
 }
 
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+fn connect(addr: SocketAddr, verify: bool, timeout: Duration) -> Result<Box<dyn Stream>, String> {
+    let unavailable = |_| tr("retaild is not running").to_string();
+    #[cfg(target_os = "macos")]
+    if let Some(path) = retail_proto::local::macos_socket(addr).map_err(|e| e.to_string())? {
+        let stream = std::os::unix::net::UnixStream::connect(path).map_err(unavailable)?;
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
+        return Ok(Box::new(stream));
+    }
+
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(unavailable)?;
+    // Changes carry invite codes, passwords and backups, and their answers
+    // are acted on. Check the listener before sending anything to it.
+    if verify {
+        retail_proto::local::check_listener(addr)?;
+    }
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    Ok(Box::new(stream))
+}
+
 /// POSTs `path` and saves the answer in `dir` under the name the daemon
 /// gives it, streaming (installers are tens of MiB)
 fn download(
@@ -406,10 +430,7 @@ fn download(
     dir: &Path,
     timeout: Duration,
 ) -> Result<PathBuf, String> {
-    retail_proto::local::check_listener(addr)?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
-        .map_err(|_| tr("retaild is not running").to_string())?;
-    s.set_read_timeout(Some(timeout)).ok();
+    let mut s = connect(addr, true, timeout)?;
     let token = retail_proto::local::read_token()
         .map(|t| format!("X-Retail-Token: {t}\r\n"))
         .unwrap_or_default();
@@ -461,10 +482,12 @@ fn download(
 }
 
 /// A POST to the real daemon with no body, its answer left to read
-pub fn open_post(addr: SocketAddr, path: &str) -> Result<TcpStream, String> {
-    retail_proto::local::check_listener(addr)?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
-        .map_err(|_| tr("retaild is not running").to_string())?;
+pub fn open_post(
+    addr: SocketAddr,
+    path: &str,
+    timeout: Duration,
+) -> Result<impl Read + use<>, String> {
+    let mut s = connect(addr, true, timeout)?;
     let token = retail_proto::local::read_token()
         .map(|t| {
             format!(
@@ -539,6 +562,11 @@ pub fn status_blocking(addr: SocketAddr) -> Result<retail_proto::api::StatusResp
     call(addr, "GET", "/status", None, Duration::from_secs(3))
 }
 
+pub fn trusted_status(addr: SocketAddr) -> Result<StatusResponse, String> {
+    let stream = connect(addr, true, Duration::from_secs(3))?;
+    request(stream, "GET", "/status", None)
+}
+
 pub fn post_blocking(addr: SocketAddr, path: &str, body: &str) -> Result<(), String> {
     post_blocking_timeout(addr, path, body, Duration::from_secs(5))
 }
@@ -559,18 +587,20 @@ fn call<T: serde::de::DeserializeOwned>(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<T, String> {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
-        .map_err(|_| tr("retaild is not running").to_string())?;
-    // Changes carry invite codes, passwords and backups, and their answers are
-    // acted on: only for the real daemon. Status reads go to whoever answers.
-    if method != "GET" {
-        retail_proto::local::check_listener(addr)?;
-    }
-    s.set_read_timeout(Some(timeout)).ok();
-    s.set_write_timeout(Some(timeout)).ok();
+    request(connect(addr, method != "GET", timeout)?, method, path, body)
+}
+
+fn request<T: serde::de::DeserializeOwned>(
+    mut s: Box<dyn Stream>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<T, String> {
     let body = body.unwrap_or("");
     // Read each time because the daemon writes a new token whenever it starts
-    let token = retail_proto::local::read_token()
+    let token = (method != "GET")
+        .then(retail_proto::local::read_token)
+        .flatten()
         .map(|t| format!("X-Retail-Token: {t}\r\n"))
         .unwrap_or_default();
     let req = format!(

@@ -109,14 +109,20 @@ case "$ASSET" in
         fi ;;
     *.dmg)
         hdiutil attach -nobrowse -readonly -mountpoint "$TMP/vol" "$TMP/$ASSET" >/dev/null
+        installer="$TMP/vol/Install retail.app/Contents/MacOS/retail"
+        # Older releases use a different name for the installer app.
+        [ -x "$installer" ] || installer="$TMP/vol/retail.app/Contents/MacOS/retail"
         say "installing"
         if [ -n "$INVITE" ]; then
-            $SUDO "$TMP/vol/retail.app/Contents/MacOS/retail" --yes --invite "$INVITE" || { hdiutil detach "$TMP/vol" >/dev/null; exit 1; }
+            $SUDO "$installer" --yes --invite "$INVITE" || { hdiutil detach "$TMP/vol" >/dev/null; exit 1; }
             JOINED=1
         else
-            $SUDO "$TMP/vol/retail.app/Contents/MacOS/retail" --yes || { hdiutil detach "$TMP/vol" >/dev/null; exit 1; }
+            $SUDO "$installer" --yes || { hdiutil detach "$TMP/vol" >/dev/null; exit 1; }
         fi
-        hdiutil detach "$TMP/vol" >/dev/null ;;
+        hdiutil detach "$TMP/vol" >/dev/null
+        if [ -n "$SUDO" ]; then
+            /usr/bin/open -g -a /Applications/retail.app >/dev/null 2>&1 || true
+        fi ;;
 esac
 
 # Where the installer put the programs

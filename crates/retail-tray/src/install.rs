@@ -444,14 +444,17 @@ fn after_install(opts: &Opts, installed: bool) -> bool {
     if desktop && let Err(e) = autostart(&tray) {
         eprintln!("retail: could not start the tray app at sign-in: {e}");
     }
-    // On an update a tray app already running restarts itself into the new
-    // one when it sees its program file replaced; starting another would make two
-    if desktop && !installed {
+    // The macOS installer stops the old tray before replacing its app bundle.
+    // On the other platforms a running tray restarts itself into the new one.
+    let restarts_tray = cfg!(target_os = "macos") && opts.service && opts.prefix.is_none();
+    if desktop && (!installed || restarts_tray) {
         // Not on the installer's output, which a script may be reading to its end
         use std::process::Stdio;
-        // With its popup open, so it is plain that retail is there
-        let _ = std::process::Command::new(&tray)
-            .arg("--show")
+        let mut command = std::process::Command::new(&tray);
+        if !installed {
+            command.arg("--show");
+        }
+        let _ = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -467,6 +470,8 @@ fn has_desktop() -> bool {
     if cfg!(target_os = "linux") {
         (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
             && std::env::var_os("SUDO_USER").is_none()
+    } else if cfg!(target_os = "macos") {
+        !is_admin()
     } else {
         true
     }
@@ -503,11 +508,18 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
             .map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let mut src = File::open(source).map_err(|e| format!("reading the installer: {e}"))?;
+    #[cfg(target_os = "macos")]
+    if o.service && o.prefix.is_none() && dir.join("retaild").is_file() {
+        stop_installed_tray(&[
+            dir.join("retail-tray"),
+            Path::new(crate::app_entry::APP).join("Contents/MacOS/retail-tray"),
+        ])?;
+    }
     if o.service {
         // A daemon installed before is stopped by its own program
         let _ = daemon_service(&dir.join(exe("retaild")), "stop");
     }
-    let mut src = File::open(source).map_err(|e| format!("reading the installer: {e}"))?;
     copy_range(&mut src, 0, m.base_len, &dir.join(exe("retail-tray")))?;
     for f in &m.files {
         if !safe_name(&f.name) {
@@ -558,6 +570,51 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
         Some(invite) => join(invite, o.switch),
         None => wait_for_daemon().map(|_| ()),
     }
+}
+
+/// Stops the installed tray, including copies running in other login sessions.
+#[cfg(target_os = "macos")]
+fn stop_installed_tray(paths: &[PathBuf]) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let is_tray = |pid| {
+        let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the output buffer is writable and sized for proc_pidpath.
+        let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        len > 0 && paths.iter().any(|p| p.as_os_str().as_bytes() == &path[..len as usize])
+    };
+    let out = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-x", "retail-tray"])
+        .output()
+        .map_err(|e| format!("finding the running retail app: {e}"))?;
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(format!(
+            "finding the running retail app: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let pids: Vec<libc::pid_t> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .filter(|&pid| pid > 0 && pid as u32 != std::process::id() && is_tray(pid))
+        .collect();
+    for &pid in &pids {
+        // SAFETY: pid is a positive PID whose executable is the installed tray app.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if is_tray(pid) {
+                return Err(format!("closing the running retail app: {error}"));
+            }
+        }
+    }
+    let start = Instant::now();
+    while pids.iter().copied().any(is_tray) {
+        if start.elapsed() >= Duration::from_secs(5) {
+            return Err("the running retail app did not close".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// On Linux the users who may control retail are root and the `retail`
@@ -625,15 +682,13 @@ fn copy_range(src: &mut File, offset: u64, len: u64, dest: &Path) -> Result<(), 
 fn wait_for_daemon() -> Result<retail_proto::api::StatusResponse, String> {
     let addr = api_addr();
     let start = Instant::now();
-    let status = loop {
-        match crate::api::status_blocking(addr) {
-            Ok(s) => break s,
+    loop {
+        match crate::api::trusted_status(addr) {
+            Ok(s) => return Ok(s),
             Err(_) if start.elapsed() < API_WAIT => std::thread::sleep(Duration::from_millis(300)),
             Err(e) => return Err(trf("retaild did not start: {error}", &[("error", &e)])),
         }
-    };
-    retail_proto::local::check_listener(addr)?;
-    Ok(status)
+    }
 }
 
 /// Waits for the daemon, then joins. A device in another network leaves it
@@ -651,7 +706,7 @@ fn join(invite: &str, switch: bool) -> Result<(), String> {
         && start.elapsed() < API_WAIT
     {
         std::thread::sleep(Duration::from_millis(500));
-        match crate::api::status_blocking(addr) {
+        match crate::api::trusted_status(addr) {
             Ok(s) => status = s,
             Err(_) => break,
         }

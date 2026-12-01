@@ -24,6 +24,46 @@ use crate::backend::Backend;
 
 pub const LOCAL_HEADER: &str = "x-retail-local";
 
+#[cfg(target_os = "macos")]
+pub fn bind_unix(
+    addr: std::net::SocketAddr,
+) -> anyhow::Result<Option<(tokio::net::UnixListener, UnixSocketPath)>> {
+    use anyhow::Context;
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(None);
+    }
+    let Some(path) = retail_proto::local::macos_socket_path(addr) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        path.parent().is_some_and(retail_proto::programs::root_only),
+        "the local API socket directory is writable by users other than root"
+    );
+    if let Some(stale) = retail_proto::local::macos_socket(addr)? {
+        std::fs::remove_file(stale).context("removing the old local API socket")?;
+    }
+    let listener = tokio::net::UnixListener::bind(&path)
+        .with_context(|| format!("binding local API on {}", path.display()))?;
+    let path = UnixSocketPath(path);
+    // Access to the token still controls mutations, the same as on TCP.
+    std::fs::set_permissions(&path.0, std::fs::Permissions::from_mode(0o666))
+        .context("setting permissions on the local API socket")?;
+    Ok(Some((listener, path)))
+}
+
+#[cfg(target_os = "macos")]
+pub struct UnixSocketPath(std::path::PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for UnixSocketPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Whether the request carried the administrator token
 #[derive(Clone, Copy)]
 struct Admin(bool);

@@ -198,10 +198,10 @@ jobs:
           python3 scripts/bundle.py uni/installer uni/retail-tray retaild=uni/retaild retail=uni/retail
           chmod +x uni/retail-tray
           uni/retail-tray --write-icns uni/retail.icns
-          python3 scripts/bundle.py --app image/retail.app uni/installer uni/retail-tray uni/retail.icns
-          codesign --force --deep --sign - image/retail.app
-          codesign --verify --deep --strict --verbose=2 image/retail.app
-          # Dragged onto Applications as other Mac apps are, in a window laid out for it
+          installer='image/Install retail.app'
+          python3 scripts/bundle.py --app "$installer" uni/installer uni/retail-tray uni/retail.icns
+          codesign --force --deep --sign - "$installer"
+          codesign --verify --deep --strict --verbose=2 "$installer"
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --quiet dmgbuild==1.6.5 pillow==11.3.0
           "$RUNNER_TEMP/py/bin/python" scripts/dmg.py plain.dmg image
@@ -217,26 +217,41 @@ jobs:
       - name: Try the macOS installer
         run: |
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" out/retail-macos.dmg
-          test "$(readlink "$RUNNER_TEMP/vol/Applications")" = /Applications
+          test ! -e "$RUNNER_TEMP/vol/Applications"
           test -s "$RUNNER_TEMP/vol/.DS_Store"
           ls -a "$RUNNER_TEMP/vol" | grep -q "^.background"
-          test -s "$RUNNER_TEMP/vol/retail.app/Contents/Resources/retail.icns"
-          mkdir try && ditto "$RUNNER_TEMP/vol/retail.app" try/retail.app
+          test -s "$RUNNER_TEMP/vol/Install retail.app/Contents/Resources/retail.icns"
+          mkdir try && ditto "$RUNNER_TEMP/vol/Install retail.app" 'try/Install retail.app'
           hdiutil detach "$RUNNER_TEMP/vol"
           cd try
           # As a browser download arrives: what Gatekeeper makes of it (an
           # unsigned app is expected to be refused here; the point is "refused", not "damaged")
-          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" retail.app
-          spctl --assess --type execute --verbose=4 retail.app || true
-          codesign --verify --deep --strict --verbose=2 retail.app
-          xattr -d com.apple.quarantine retail.app
-          ./retail.app/Contents/MacOS/retail --package-info
-          sudo ./retail.app/Contents/MacOS/retail --yes --prefix "$RUNNER_TEMP/r" --no-service --no-autostart
+          installer='Install retail.app'
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$installer"
+          spctl --assess --type execute --verbose=4 "$installer" || true
+          codesign --verify --deep --strict --verbose=2 "$installer"
+          xattr -d com.apple.quarantine "$installer"
+          "$installer/Contents/MacOS/retail" --package-info
+          sudo "$installer/Contents/MacOS/retail" --yes --prefix "$RUNNER_TEMP/r" --no-service --no-autostart
           ls -l "$RUNNER_TEMP/r/bin"
           "$RUNNER_TEMP/r/bin/retail" status
           # A change from a user other than the daemon's (root): the listener
           # check must find root's socket, and the admin group may control retail
           "$RUNNER_TEMP/r/bin/retail" set --auto-update false
+          "$RUNNER_TEMP/r/bin/retail" set --auto-update true
+          curl --fail --silent --show-error --unix-socket /var/run/retail-api-127.0.0.1-41112.sock \
+            -H 'X-Retail-Local: 1' http://127.0.0.1/status | jq -e '.prefs.auto_update'
+          # An invalid invite still reaches retaild, which rejects it with a 400.
+          code=$(curl --silent --show-error --output "$RUNNER_TEMP/invite-error" --write-out '%{http_code}' \
+            --unix-socket /var/run/retail-api-127.0.0.1-41112.sock -H 'X-Retail-Local: 1' \
+            -H "X-Retail-Token: $(cat '/Library/Application Support/retail-api/token')" \
+            -H 'Content-Type: application/json' --data '{"invite":"invalid"}' http://127.0.0.1/up)
+          test "$code" = 400
+          # The new transport still requires the control token for writes.
+          code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --unix-socket /var/run/retail-api-127.0.0.1-41112.sock -H 'X-Retail-Local: 1' \
+            -H 'Content-Type: application/json' --data '{"auto_update":false}' http://127.0.0.1/prefs)
+          test "$code" = 403
           sudo pkill -f "$RUNNER_TEMP/r/bin/retaild"
       # The one-line script as a Mac user would run it: the disk image,
       # checked, mounted, installed with launchd
@@ -251,6 +266,19 @@ jobs:
           # with its own copy of the tray app (macOS 27 shows no menu bar icon otherwise)
           test -x /Applications/retail.app/Contents/MacOS/retail-tray
           ls -laR /Applications/retail.app
+          codesign --verify --deep --strict --verbose=2 /Applications/retail.app
+          # Leave a process running from the installed app's path during a DMG update.
+          # A plain executable keeps this check independent of the runner's GUI session.
+          tray=/Applications/retail.app/Contents/MacOS/retail-tray
+          sudo cp /bin/sleep "$tray.test"
+          sudo mv -f "$tray.test" "$tray"
+          "$tray" 60 &
+          old_tray=$!
+          trap 'kill "$old_tray" 2>/dev/null || true' EXIT
+          kill -0 "$old_tray"
+          sudo 'try/Install retail.app/Contents/MacOS/retail' --yes --no-autostart
+          if kill -0 "$old_tray" 2>/dev/null; then echo 'the previous tray is still running'; exit 1; fi
+          trap - EXIT
           codesign --verify --deep --strict --verbose=2 /Applications/retail.app
           # An older copy is replaced when the daemon starts
           sudo touch /Library/retail/bin/retail-tray
