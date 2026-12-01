@@ -38,12 +38,18 @@ const PRIO_MAIN: &str = "5210";
 const PRIO_TUNNEL: &str = "5230";
 
 /// 0 when not pinned
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "windows")]
 static BYPASS_IFINDEX: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "macos")]
+static BYPASS_V4: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "macos")]
+static BYPASS_V6: AtomicU32 = AtomicU32::new(0);
 
 /// Call before `connect`/`bind`. On Windows and macOS it also works on a live
 /// socket.
-pub fn bypass(sock: socket2::SockRef<'_>) -> io::Result<()> {
+pub fn bypass(sock: socket2::SockRef<'_>, prefer_ipv6: bool) -> io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = prefer_ipv6;
     #[cfg(target_os = "linux")]
     {
         sock.set_mark(BYPASS_MARK)
@@ -54,11 +60,16 @@ pub fn bypass(sock: socket2::SockRef<'_>) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let idx = std::num::NonZeroU32::new(BYPASS_IFINDEX.load(Ordering::Relaxed));
-        // Only one of the two applies, depending on the socket's family
-        let _ = sock.bind_device_by_index_v4(idx);
-        let _ = sock.bind_device_by_index_v6(idx);
-        Ok(())
+        use std::num::NonZeroU32;
+        let v4 = NonZeroU32::new(BYPASS_V4.load(Ordering::Relaxed));
+        let v6 = NonZeroU32::new(BYPASS_V6.load(Ordering::Relaxed));
+        if sock.local_addr()?.as_socket_ipv4().is_some() {
+            sock.bind_device_by_index_v4(v4)
+        } else {
+            // macOS uses one scope for both families on a dual-stack socket.
+            let interface = if prefer_ipv6 { v6.or(v4) } else { v4.or(v6) };
+            sock.bind_device_by_index_v6(interface)
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
@@ -144,19 +155,26 @@ pub struct ClientRoutes {
     tun: String,
     #[allow(dead_code)]
     tun_index: u32,
+    #[cfg(target_os = "macos")]
+    installed: Vec<(&'static str, &'static str)>,
+    #[cfg(target_os = "macos")]
+    ipv6_alias: bool,
 }
 
 impl ClientRoutes {
     pub fn activate(tun: &str, tun_index: u32) -> Result<Self> {
-        let routes = ClientRoutes {
+        #[allow(unused_mut)]
+        let mut routes = ClientRoutes {
             tun: tun.to_string(),
             tun_index,
+            #[cfg(target_os = "macos")]
+            installed: Vec::new(),
+            #[cfg(target_os = "macos")]
+            ipv6_alias: false,
         };
+        #[cfg(not(target_os = "macos"))]
         routes.cleanup();
-        if let Err(e) = routes.install() {
-            routes.cleanup();
-            return Err(e);
-        }
+        routes.install()?;
         tracing::info!(tun, "exit node routes installed");
         Ok(routes)
     }
@@ -348,56 +366,63 @@ impl ClientRoutes {
     }
 
     #[cfg(target_os = "macos")]
-    fn install(&self) -> Result<()> {
-        let physical =
-            macos::default_interface().context("finding the default network interface")?;
-        BYPASS_IFINDEX.store(physical, Ordering::Relaxed);
-        for prefix in macos::EXIT_V4 {
-            run(
-                "route",
-                &["-q", "-n", "add", "-inet", prefix, "-interface", &self.tun],
-            )?;
-        }
-        for prefix in macos::EXIT_V6 {
-            let _ = run(
-                "route",
-                &["-q", "-n", "add", "-inet6", prefix, "-interface", &self.tun],
-            );
+    fn install(&mut self) -> Result<()> {
+        let ipv4 = macos::default_interface("-inet").context("finding the IPv4 uplink")?;
+        let ipv6 = macos::default_interface("-inet6").context("finding the IPv6 uplink")?;
+        anyhow::ensure!(ipv4.is_some() || ipv6.is_some(), "no default network route");
+        BYPASS_V4.store(ipv4.unwrap_or_default(), Ordering::Relaxed);
+        BYPASS_V6.store(ipv6.unwrap_or_default(), Ordering::Relaxed);
+
+        // Darwin needs an IPv6 address on the tunnel before it accepts IPv6
+        // interface routes. The data plane discards the IPv6 packets.
+        run(
+            "/sbin/ifconfig",
+            &[
+                &self.tun,
+                "inet6",
+                macos::EXIT_IPV6_ADDR,
+                "prefixlen",
+                "128",
+                "alias",
+            ],
+        )?;
+        self.ipv6_alias = true;
+        for (family, prefixes) in [
+            ("-inet", &macos::EXIT_V4[..]),
+            ("-inet6", &macos::EXIT_V6[..]),
+        ] {
+            for &prefix in prefixes {
+                macos::add_route(family, prefix, &self.tun)?;
+                self.installed.push((family, prefix));
+            }
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     fn cleanup(&self) {
-        for prefix in macos::EXIT_V4 {
+        for &(family, prefix) in self.installed.iter().rev() {
             run_quiet(
-                "route",
+                "/sbin/route",
                 &[
                     "-q",
                     "-n",
                     "delete",
-                    "-inet",
+                    family,
                     prefix,
                     "-interface",
                     &self.tun,
                 ],
             );
         }
-        for prefix in macos::EXIT_V6 {
+        if self.ipv6_alias {
             run_quiet(
-                "route",
-                &[
-                    "-q",
-                    "-n",
-                    "delete",
-                    "-inet6",
-                    prefix,
-                    "-interface",
-                    &self.tun,
-                ],
+                "/sbin/ifconfig",
+                &[&self.tun, "inet6", macos::EXIT_IPV6_ADDR, "-alias"],
             );
         }
-        BYPASS_IFINDEX.store(0, Ordering::Relaxed);
+        BYPASS_V4.store(0, Ordering::Relaxed);
+        BYPASS_V6.store(0, Ordering::Relaxed);
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -1126,6 +1151,8 @@ mod tests {
 mod macos {
     use std::io;
 
+    pub(super) const EXIT_IPV6_ADDR: &str = "fd72:6574:6169:6c00::1";
+
     // XNU can look up an interface-bound socket's fallback route by the zero
     // destination key. A tunnel route starting at zero can hide that default.
     pub(super) const EXIT_V4: [&str; 8] = [
@@ -1152,23 +1179,50 @@ mod macos {
         "64:ff9b:1::/48",
     ];
 
-    pub fn default_interface() -> io::Result<u32> {
-        let out = std::process::Command::new("route")
-            .args(["-n", "get", "default"])
+    pub(super) fn add_route(family: &str, prefix: &str, tun: &str) -> anyhow::Result<()> {
+        let out = std::process::Command::new("/sbin/route")
+            .args(["-n", "add", family, prefix, "-interface", tun])
+            .output()?;
+        let message = String::from_utf8_lossy(&out.stdout);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        // route can exit successfully after a rejected routing socket request.
+        anyhow::ensure!(
+            out.status.success()
+                && errors.is_empty()
+                && message.trim() == format!("add net {prefix}: gateway {tun}"),
+            "adding macOS exit route {prefix} on {tun}: {}{}",
+            message.trim(),
+            errors.trim()
+        );
+        Ok(())
+    }
+
+    pub(super) fn default_interface(family: &str) -> io::Result<Option<u32>> {
+        let out = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", family, "default"])
             .output()?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let name = text
+        let Some(name) = text
             .lines()
             .find_map(|l| l.trim().strip_prefix("interface:"))
             .map(str::trim)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no default route"))?;
+        else {
+            let errors = String::from_utf8_lossy(&out.stderr);
+            if errors.contains("not in table") {
+                return Ok(None);
+            }
+            return Err(io::Error::other(format!(
+                "reading macOS default route: {}",
+                errors.trim()
+            )));
+        };
         let c = std::ffi::CString::new(name).map_err(io::Error::other)?;
         // SAFETY: valid NUL-terminated string
         let index = unsafe { libc::if_nametoindex(c.as_ptr()) };
         if index == 0 {
             Err(io::Error::last_os_error())
         } else {
-            Ok(index)
+            Ok(Some(index))
         }
     }
 
@@ -1178,7 +1232,7 @@ mod macos {
         use socket2::{Domain, Protocol, SockRef, Socket, Type};
         use std::net::{Ipv4Addr, SocketAddr};
 
-        let physical = default_interface().unwrap();
+        let physical = default_interface("-inet").unwrap().unwrap();
         let server: SocketAddr = "198.51.100.23:443".parse().unwrap();
         let device = tun_rs::DeviceBuilder::new()
             .ipv4(Ipv4Addr::new(100, 64, 0, 1), 10, None)
@@ -1188,8 +1242,8 @@ mod macos {
         let exit = super::ClientRoutes::activate(&tun, 0).unwrap();
 
         assert_eq!(
-            default_interface().unwrap(),
-            physical,
+            default_interface("-inet").unwrap(),
+            Some(physical),
             "the tunnel route hid the physical default route"
         );
         for addr in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(198, 51, 100, 23)] {
@@ -1199,7 +1253,7 @@ mod macos {
             );
         }
         let control = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        super::bypass(SockRef::from(&control)).unwrap();
+        super::bypass(SockRef::from(&control), false).unwrap();
         // Connecting UDP selects a route without sending a packet.
         control
             .connect(&server.into())
@@ -1277,7 +1331,7 @@ mod macos {
             );
         }
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        super::bypass(SockRef::from(&socket)).unwrap();
+        super::bypass(SockRef::from(&socket), true).unwrap();
         let server: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
         socket
             .connect(&server.into())

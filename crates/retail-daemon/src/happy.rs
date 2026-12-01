@@ -67,7 +67,7 @@ async fn connect_one(addr: SocketAddr) -> io::Result<TcpStream> {
     // A server's mesh address (a device hosting the network) is reached
     // through the tunnel; everything else around it
     let mesh = matches!(addr, SocketAddr::V4(v4) if retail_proto::in_mesh(*v4.ip()));
-    if !mesh && let Err(e) = crate::exit::bypass(socket2::SockRef::from(&sock)) {
+    if !mesh && let Err(e) = crate::exit::bypass(socket2::SockRef::from(&sock), addr.is_ipv6()) {
         tracing::debug!("marking control socket: {e}");
     }
     sock.connect(addr).await

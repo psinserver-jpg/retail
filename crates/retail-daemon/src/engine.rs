@@ -1168,7 +1168,7 @@ impl Engine {
     /// Re-applies the exit-node socket bypass, needed on Windows/macOS where it
     /// pins the socket to the current interface.
     pub fn refresh_bypass(&self) {
-        if let Err(e) = crate::exit::bypass(socket2::SockRef::from(&self.udp)) {
+        if let Err(e) = crate::exit::bypass(socket2::SockRef::from(&self.udp), false) {
             tracing::debug!("re-pinning the UDP socket: {e}");
         }
     }
@@ -3430,7 +3430,7 @@ fn bind_udp(port: u16) -> std::io::Result<(std::net::UdpSocket, bool)> {
             (s, false)
         }
     };
-    if let Err(e) = crate::exit::bypass(socket2::SockRef::from(&sock)) {
+    if let Err(e) = crate::exit::bypass(socket2::SockRef::from(&sock), false) {
         tracing::debug!("marking the UDP socket: {e}");
     }
     sock.set_nonblocking(true)?;
