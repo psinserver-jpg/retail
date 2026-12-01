@@ -193,6 +193,13 @@ pub fn run(args: &[String]) -> Option<i32> {
         return Some(0);
     }
     let (source, manifest) = found?;
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == "--finish-install") {
+        // The shell installer runs its system-wide step with sudo, then
+        // registers and starts the tray in the invoking user's session.
+        after_install(&opts, true);
+        return Some(0);
+    }
     crate::i18n::set(crate::config::Config::load().language);
     QUIET.store(opts.yes, std::sync::atomic::Ordering::Relaxed);
     // The command line's code, the package's, or none (the official installer)

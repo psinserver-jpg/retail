@@ -119,10 +119,10 @@ case "$ASSET" in
         else
             $SUDO "$installer" --yes || { hdiutil detach "$TMP/vol" >/dev/null; exit 1; }
         fi
-        hdiutil detach "$TMP/vol" >/dev/null
-        if [ -n "$SUDO" ]; then
-            /usr/bin/open -g -a /Applications/retail.app >/dev/null 2>&1 || true
-        fi ;;
+        if [ -n "$SUDO" ] && [ "$installer" = "$TMP/vol/Install retail.app/Contents/MacOS/retail" ]; then
+            "$installer" --finish-install
+        fi
+        hdiutil detach "$TMP/vol" >/dev/null ;;
 esac
 
 # Where the installer put the programs

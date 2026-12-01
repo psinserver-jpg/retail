@@ -259,6 +259,7 @@ jobs:
         run: |
           mkdir rel && cp out/retail-macos.dmg rel/ && (cd rel && shasum -a 256 * > SHA256SUMS)
           RETAIL_RELEASES="file://$PWD/rel" sh scripts/install.sh
+          grep -q '<string>/Library/retail/bin/retail-tray</string>' "$HOME/Library/LaunchAgents/dev.retail.tray.plist"
           sleep 2
           /usr/local/bin/retail status
           # retail.app in Applications, which is the menu bar app
