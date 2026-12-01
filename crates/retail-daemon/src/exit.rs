@@ -9,8 +9,10 @@
 //! - Linux: sockets carry the fwmark [`BYPASS_MARK`] and policy rules send
 //!   everything else to a table whose default route is the TUN device (the
 //!   wg-quick scheme). Specific main-table routes (LAN) still win.
-//! - Windows / macOS: two /1 routes cover the default route, and our sockets
-//!   are pinned to the physical interface (`IP_UNICAST_IF` / `IP_BOUND_IF`).
+//! - Windows: two /1 routes cover the default route, and our sockets use
+//!   `IP_UNICAST_IF` to stay on the physical interface.
+//! - macOS: nonzero network prefixes cover public destinations while leaving
+//!   the physical default route available to sockets using `IP_BOUND_IF`.
 //!
 //! The tunnel carries IPv4 only, so IPv6 to the internet is blocked while an
 //! exit node is in use instead of leaking around it.
@@ -350,13 +352,13 @@ impl ClientRoutes {
         let physical =
             macos::default_interface().context("finding the default network interface")?;
         BYPASS_IFINDEX.store(physical, Ordering::Relaxed);
-        for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
+        for prefix in macos::EXIT_V4 {
             run(
                 "route",
                 &["-q", "-n", "add", "-inet", prefix, "-interface", &self.tun],
             )?;
         }
-        for prefix in ["::/1", "8000::/1"] {
+        for prefix in macos::EXIT_V6 {
             let _ = run(
                 "route",
                 &["-q", "-n", "add", "-inet6", prefix, "-interface", &self.tun],
@@ -367,7 +369,7 @@ impl ClientRoutes {
 
     #[cfg(target_os = "macos")]
     fn cleanup(&self) {
-        for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
+        for prefix in macos::EXIT_V4 {
             run_quiet(
                 "route",
                 &[
@@ -381,7 +383,7 @@ impl ClientRoutes {
                 ],
             );
         }
-        for prefix in ["::/1", "8000::/1"] {
+        for prefix in macos::EXIT_V6 {
             run_quiet(
                 "route",
                 &[
@@ -1124,6 +1126,32 @@ mod tests {
 mod macos {
     use std::io;
 
+    // XNU can look up an interface-bound socket's fallback route by the zero
+    // destination key. A tunnel route starting at zero can hide that default.
+    pub(super) const EXIT_V4: [&str; 8] = [
+        "1.0.0.0/8",
+        "2.0.0.0/7",
+        "4.0.0.0/6",
+        "8.0.0.0/5",
+        "16.0.0.0/4",
+        "32.0.0.0/3",
+        "64.0.0.0/2",
+        "128.0.0.0/1",
+    ];
+    pub(super) const EXIT_V6: [&str; 10] = [
+        "100::/8",
+        "200::/7",
+        "400::/6",
+        "800::/5",
+        "1000::/4",
+        "2000::/3",
+        "4000::/2",
+        "8000::/1",
+        // NAT64 prefixes inside ::/8 must also go to the IPv4-only tunnel.
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+    ];
+
     pub fn default_interface() -> io::Result<u32> {
         let out = std::process::Command::new("route")
             .args(["-n", "get", "default"])
@@ -1147,8 +1175,8 @@ mod macos {
     #[test]
     #[ignore = "changes system routing on a disposable macOS machine"]
     fn system_exit_keeps_the_physical_default_route() {
-        use std::net::{Ipv4Addr, SocketAddr};
         use socket2::{Domain, Protocol, SockRef, Socket, Type};
+        use std::net::{Ipv4Addr, SocketAddr};
 
         let physical = default_interface().unwrap();
         let server: SocketAddr = "198.51.100.23:443".parse().unwrap();
@@ -1165,12 +1193,31 @@ mod macos {
             "the tunnel route hid the physical default route"
         );
         for addr in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(198, 51, 100, 23)] {
-            assert_eq!(super::macos_route_interface(addr).as_deref(), Some(tun.as_str()));
+            assert_eq!(
+                super::macos_route_interface(addr).as_deref(),
+                Some(tun.as_str())
+            );
         }
         let control = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
         super::bypass(SockRef::from(&control)).unwrap();
         // Connecting UDP selects a route without sending a packet.
-        control.connect(&server.into()).expect("the bound socket lost the physical route");
+        control
+            .connect(&server.into())
+            .expect("the bound socket lost the physical route");
+
+        for addr in ["2001:db8::1", "64:ff9b::c633:6417", "64:ff9b:1::1"] {
+            let route = std::process::Command::new("route")
+                .args(["-n", "get", "-inet6", addr])
+                .output()
+                .unwrap();
+            assert!(
+                route.status.success()
+                    && String::from_utf8_lossy(&route.stdout).lines().any(|line| {
+                        line.trim().strip_prefix("interface:").map(str::trim) == Some(tun.as_str())
+                    }),
+                "IPv6 destination {addr} was not routed to the IPv4-only tunnel"
+            );
+        }
 
         drop(exit);
         assert_ne!(
