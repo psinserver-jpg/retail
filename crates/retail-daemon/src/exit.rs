@@ -1230,6 +1230,71 @@ mod macos {
             "the tunnel route remained after disabling the exit node"
         );
     }
+
+    #[test]
+    #[ignore = "changes system routing on a disposable macOS machine without an IPv6 default"]
+    fn system_exit_blocks_ipv6_with_an_uplink() {
+        use socket2::{Domain, Protocol, SockRef, Socket, Type};
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let lookup = |dest: &str| {
+            let out = std::process::Command::new("route")
+                .args(["-n", "get", "-inet6", dest])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("interface:").map(str::trim))
+                .map(str::to_owned)
+        };
+        assert!(
+            lookup("default").is_none(),
+            "the test needs its own IPv6 default"
+        );
+        let uplink = tun_rs::DeviceBuilder::new()
+            .ipv6("fd72:6574:6169:6c01::1", 128)
+            .build_sync()
+            .unwrap();
+        let uplink_name = uplink.name().unwrap();
+        super::run(
+            "route",
+            &["-n", "add", "-inet6", "default", "-interface", &uplink_name],
+        )
+        .unwrap();
+        assert_eq!(lookup("default").as_deref(), Some(uplink_name.as_str()));
+
+        let device = tun_rs::DeviceBuilder::new()
+            .ipv4(Ipv4Addr::new(100, 64, 0, 1), 10, None)
+            .build_sync()
+            .unwrap();
+        let tun = device.name().unwrap();
+        let exit = super::ClientRoutes::activate(&tun, 0).unwrap();
+        for addr in ["2001:db8::1", "64:ff9b::c633:6417", "64:ff9b:1::1"] {
+            assert_eq!(
+                lookup(addr).as_deref(),
+                Some(tun.as_str()),
+                "IPv6 escaped the exit via {addr}"
+            );
+        }
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        super::bypass(SockRef::from(&socket)).unwrap();
+        let server: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        socket
+            .connect(&server.into())
+            .expect("IPv6 control traffic lost the uplink");
+        assert_eq!(
+            socket
+                .local_addr()
+                .unwrap()
+                .as_socket_ipv6()
+                .unwrap()
+                .ip()
+                .to_string(),
+            "fd72:6574:6169:6c01::1"
+        );
+        drop(exit);
+        assert_eq!(lookup("2001:db8::1").as_deref(), Some(uplink_name.as_str()));
+    }
 }
 
 #[cfg(test)]
